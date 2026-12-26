@@ -379,12 +379,8 @@ fn validate_manifest(
     {
         bail!("manifest transport_version does not match catalog transport_version {version}");
     }
-    for (capability, expected_version) in expected_capabilities {
-        if manifest.capabilities.get(capability) != Some(expected_version) {
-            bail!(
-                "manifest capability '{capability}' does not match catalog version {expected_version}"
-            );
-        }
+    if manifest.capabilities != *expected_capabilities {
+        bail!("manifest capabilities do not match catalog capabilities");
     }
     validate_compatibility(manifest)
 }

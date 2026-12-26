@@ -57,6 +57,10 @@ fn catalog_and_manifest_validate_capability_versions() {
     .unwrap();
     validate_manifest("alttrash", "0.1.0", 2, "0.2.10", None, &selected.capabilities, &manifest)
         .unwrap();
+    assert!(
+        validate_manifest("alttrash", "0.1.0", 2, "0.2.10", None, &BTreeMap::new(), &manifest)
+            .is_err()
+    );
     for bad in [
         r#"{"name":"alttrash","version":"0.1.0","protocol":2,"min_recall":"0.2.10","capabilities":{"session_trash":0}}"#,
         r#"{"name":"alttrash","version":"0.1.0","protocol":2,"min_recall":"0.2.10","capabilities":{"session_trash":2}}"#,

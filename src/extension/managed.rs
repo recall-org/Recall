@@ -6,7 +6,7 @@ use std::process::{Command, ExitStatus};
 use anyhow::{Context, Result, bail};
 
 use super::{
-    extension_root, installed_binary_path, is_executable_file, load_installed_state,
+    extension_root, installed_binary_path, is_executable_file, load_installed_state, semver_key,
     validate_extension_name,
 };
 
@@ -73,6 +73,7 @@ fn resolve_capability_binary(capability: Capability, root: &Path) -> Result<Opti
     let mut providers = Vec::new();
     for (ext_name, recorded) in &state.extensions {
         validate_extension_name(ext_name)?;
+        semver_key(&recorded.version)?;
         let cached;
         let caps = if recorded.capabilities.is_empty() {
             cached = super::source::cached_capabilities(root, ext_name, &recorded.version)
@@ -174,6 +175,13 @@ mod tests {
             run_capability_subcommand_with_root(Capability::SessionTrash, "delete", &[], root)
                 .is_err()
         );
+
+        fs::write(
+            installed_path(root),
+            r#"{"schema":1,"extensions":{"alt":{"version":"../../outside","description":"","capabilities":{"session_trash":1}}}}"#,
+        )
+        .unwrap();
+        assert!(resolve_capability_binary(Capability::SessionTrash, root).is_err());
     }
 
     #[cfg(unix)]
