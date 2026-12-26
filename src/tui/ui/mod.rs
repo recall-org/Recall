@@ -11,11 +11,12 @@ mod usage_skills;
 mod viewing;
 
 use ratatui::Frame;
+use ratatui::buffer::{CellDiffOption, CellWidth};
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::scrollbar;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::{Clear, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::app::App;
@@ -82,6 +83,39 @@ pub(super) fn line_with_background(mut line: Line<'static>, bg: Color) -> Line<'
         }
     }
     line
+}
+
+pub(super) fn clear_popup_area(f: &mut Frame, area: Rect) {
+    let buf = f.buffer_mut();
+    let visible = area.intersection(buf.area);
+    if visible.is_empty() {
+        return;
+    }
+
+    if visible.x > buf.area.x {
+        let left_x = visible.x - 1;
+        for y in visible.y..visible.bottom() {
+            if let Some(cell) = buf.cell_mut((left_x, y))
+                && cell.cell_width() > 1
+            {
+                cell.set_char(' ').set_diff_option(CellDiffOption::None);
+            }
+        }
+    }
+
+    let right_x = visible.right();
+    if right_x < buf.area.right() {
+        let last_popup_x = right_x - 1;
+        for y in visible.y..visible.bottom() {
+            let straddles_right =
+                buf.cell((last_popup_x, y)).is_some_and(|cell| cell.cell_width() > 1);
+            if straddles_right && let Some(cell) = buf.cell_mut((right_x, y)) {
+                cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+            }
+        }
+    }
+
+    f.render_widget(Clear, visible);
 }
 
 pub(super) fn render_vertical_scrollbar(
