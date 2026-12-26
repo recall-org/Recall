@@ -136,7 +136,62 @@ impl Store {
     }
 
     pub(crate) fn child_subagents(&self, parent_id: &str) -> Result<Vec<Session>> {
-        Ok(self.child_subagent_links(parent_id)?.into_iter().map(|(_, session)| session).collect())
+        let mut seen = std::collections::HashSet::new();
+        Ok(self
+            .child_subagent_links(parent_id)?
+            .into_iter()
+            .filter_map(|(_, session)| seen.insert(session.id.clone()).then_some(session))
+            .collect())
+    }
+
+    pub(crate) fn child_subagent_counts(
+        &self,
+        sessions: &[&Session],
+    ) -> Result<std::collections::HashMap<String, usize>> {
+        let mut counts = std::collections::HashMap::new();
+        if sessions.is_empty() {
+            return Ok(counts);
+        }
+        let _snapshot =
+            self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT COUNT(DISTINCT s.id)
+                 FROM session_parent_links l
+                 JOIN sessions s ON s.id = l.session_id
+                 WHERE l.parent_source = ?2
+                   AND l.parent_source_id = ?3
+                   AND (l.relation = 'spawn' OR (l.relation = 'fork' AND s.thread_role = 'subagent'))
+                   AND EXISTS (SELECT 1 FROM sessions p_chk WHERE p_chk.id = ?1)
+                   AND (
+                     CASE
+                       WHEN l.parent_sync_id IS NOT NULL THEN EXISTS (
+                         SELECT 1 FROM sync_aliases sa
+                         WHERE sa.sync_id = l.parent_sync_id AND sa.session_id = ?1
+                       )
+                       ELSE EXISTS (
+                         SELECT 1 FROM native_bindings nb_p
+                         WHERE nb_p.session_id = ?1
+                           AND nb_p.source = ?2
+                           AND nb_p.source_id = ?3
+                       ) AND EXISTS (
+                         SELECT 1 FROM native_bindings nb_c
+                         WHERE nb_c.session_id = s.id
+                       )
+                     END
+                   )",
+            )?;
+            for session in sessions {
+                let n: usize = stmt.query_row(
+                    rusqlite::params![&session.id, &session.source, &session.source_id],
+                    |row| row.get(0),
+                )?;
+                if n > 0 {
+                    counts.insert(session.id.clone(), n);
+                }
+            }
+        }
+        Ok(counts)
     }
 }
 
@@ -665,5 +720,42 @@ mod tests {
         let subagents: Vec<String> =
             store.child_subagents(&parent.id).unwrap().into_iter().map(|s| s.source_id).collect();
         assert_eq!(subagents, vec!["c-spawn", "c-fork-sub"]);
+    }
+
+    #[test]
+    fn child_subagents_and_counts_deduplicate_dual_spawn_and_fork_links() {
+        let store = store();
+        let parent = sess("parent");
+        persist(
+            &store,
+            &parent,
+            &SessionTopologyWrite {
+                thread_role: Some(ThreadRole::Primary),
+                parents: &[],
+                parser_version: Some(1),
+            },
+        );
+        let spawn_link =
+            ParentLink::new(ParentRelation::Spawn, "codex".to_string(), "parent".to_string());
+        let fork_link =
+            ParentLink::new(ParentRelation::Fork, "codex".to_string(), "parent".to_string());
+        let mut child = sess("c-dual");
+        child.started_at = 10;
+        persist(
+            &store,
+            &child,
+            &SessionTopologyWrite {
+                thread_role: Some(ThreadRole::Subagent),
+                parents: &[spawn_link, fork_link],
+                parser_version: Some(1),
+            },
+        );
+
+        let subagents = store.child_subagents(&parent.id).unwrap();
+        assert_eq!(subagents.len(), 1);
+        assert_eq!(subagents[0].id, child.id);
+
+        let counts = store.child_subagent_counts(&[&parent]).unwrap();
+        assert_eq!(counts.get(&parent.id), Some(&1));
     }
 }
