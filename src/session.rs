@@ -255,31 +255,66 @@ fn resolve_session_refs(
     source_filter: Option<&str>,
     source_id: Option<&str>,
     ids_file: Option<PathBuf>,
-) -> Result<Vec<Session>> {
+) -> Result<(Vec<Session>, Vec<String>)> {
     if let Some(path) = ids_file {
         ids.extend(read_ids_file(&path)?);
     }
 
     let mut sessions = Vec::new();
+    let mut missing = Vec::new();
     for id in ids {
-        sessions.push(resolve_session_ref(
-            store,
-            sources,
-            &SessionSelector { id: Some(id), source: None, source_id: None },
-        )?);
+        match store.get_session_by_id(&id)? {
+            Some(session) => sessions.push(session),
+            None => missing.push(id),
+        }
     }
     if source_filter.is_some() || source_id.is_some() {
-        sessions.push(resolve_session_ref(
-            store,
-            sources,
-            &SessionSelector {
-                id: None,
-                source: source_filter.map(str::to_string),
-                source_id: source_id.map(str::to_string),
-            },
-        )?);
+        let selector = SessionSelector {
+            id: None,
+            source: source_filter.map(str::to_string),
+            source_id: source_id.map(str::to_string),
+        };
+        match lookup_local_session(store, sources, &selector)? {
+            Some(session) => sessions.push(session),
+            None => missing.push(format!(
+                "source={} source_id={}",
+                source_filter.unwrap_or_default(),
+                source_id.unwrap_or_default()
+            )),
+        }
     }
-    Ok(sessions)
+    Ok((sessions, missing))
+}
+
+fn lookup_local_session(
+    store: &Store,
+    sources: &[(String, String)],
+    selector: &SessionSelector,
+) -> Result<Option<Session>> {
+    match (selector.id.as_deref(), selector.source.as_deref(), selector.source_id.as_deref()) {
+        (Some(id), None, None) => store.get_session_by_id(id),
+        (None, Some(source), Some(source_id)) => {
+            let source = crate::query::resolve_source_id(source, sources)?;
+            store.get_session_by_source_id(&source, source_id)
+        }
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            anyhow::bail!("use either --id or --source with --source-id, not both")
+        }
+        (None, Some(_), None) | (None, None, Some(_)) => {
+            anyhow::bail!("--source and --source-id must be provided together")
+        }
+        (None, None, None) => {
+            anyhow::bail!("missing session selector: pass --id or --source with --source-id")
+        }
+    }
+}
+
+fn local_index_absence(missing: &[String]) -> Option<anyhow::Error> {
+    match missing {
+        [] => None,
+        [id] => Some(anyhow::anyhow!("session is not in the local index: {id}")),
+        ids => Some(anyhow::anyhow!("sessions are not in the local index: {}", ids.join(", "))),
+    }
 }
 
 fn session_ref_json(session: &Session) -> serde_json::Value {
@@ -308,6 +343,58 @@ mod tests {
         assert!(!is_uninstalled_help_request(&to_os(&["--", "--help"])));
         assert!(!is_uninstalled_help_request(&to_os(&["--id", "abc"])));
         assert!(!is_uninstalled_help_request(&[]));
+    }
+
+    #[test]
+    fn export_selection_keeps_indexed_sessions_and_reports_the_rest() {
+        let store = Store::open_in_memory().unwrap();
+        let present = crate::types::test_support::session("present");
+        store.insert_session(&present).unwrap();
+        let (sessions, missing) = resolve_session_refs(
+            &store,
+            &[],
+            vec!["absent".to_string(), "present".to_string()],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            sessions.iter().map(|session| session.id.as_str()).collect::<Vec<_>>(),
+            ["present"]
+        );
+        assert_eq!(missing, ["absent"]);
+        let reported = local_index_absence(&missing).unwrap().to_string();
+        assert!(reported.contains("absent"));
+        assert!(!reported.contains("present"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.jsonl");
+        fs::write(&path, "keep").unwrap();
+        let options = ExportOptions {
+            session_ids: sessions.iter().map(|session| session.id.clone()).collect(),
+            sources: None,
+            time_range: TimeRange::All,
+            scope: ProjectScope::Global,
+            thread_role: None,
+            limit: None,
+            includes: ExportIncludes {
+                messages: true,
+                usage: false,
+                usage_ownership: false,
+                events: false,
+            },
+        };
+        write_jsonl_file(&store, &options, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("present"));
+        assert!(!written.contains("keep"));
+
+        let (none, only_absent) =
+            resolve_session_refs(&store, &[], vec!["absent".to_string()], None, None, None)
+                .unwrap();
+        assert!(none.is_empty());
+        assert_eq!(only_absent, ["absent"]);
     }
 
     #[test]

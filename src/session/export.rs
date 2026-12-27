@@ -16,8 +16,12 @@ pub(super) fn cmd_session_export(
 ) -> Result<()> {
     let store = Store::open()?;
     let sources = adapters::source_labels();
-    let sessions = resolve_session_refs(&store, &sources, ids, source_filter, source_id, ids_file)?;
+    let (sessions, missing) =
+        resolve_session_refs(&store, &sources, ids, source_filter, source_id, ids_file)?;
     if sessions.is_empty() {
+        if let Some(error) = local_index_absence(&missing) {
+            return Err(error);
+        }
         anyhow::bail!("no sessions selected; pass --id, --ids-file, or --source with --source-id");
     }
     let transform =
@@ -92,6 +96,9 @@ pub(super) fn cmd_session_export(
                 print!("{content}");
             }
         }
+    }
+    if let Some(error) = local_index_absence(&missing) {
+        return Err(error);
     }
     Ok(())
 }
