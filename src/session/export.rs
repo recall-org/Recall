@@ -53,10 +53,10 @@ fn export_selected_sessions(
         SessionExportFormat::Jsonl => crate::export::parse_export_includes(include)?,
         SessionExportFormat::Text => ExportIncludes::full(),
     };
+    if let Some(error) = local_index_absence(&missing) {
+        return Err(error);
+    }
     if sessions.is_empty() {
-        if let Some(error) = local_index_absence(&missing) {
-            return Err(error);
-        }
         anyhow::bail!("no sessions selected; pass --id, --ids-file, or --source with --source-id");
     }
     let transform =
@@ -125,9 +125,6 @@ fn export_selected_sessions(
                 print!("{content}");
             }
         }
-    }
-    if let Some(error) = local_index_absence(&missing) {
-        return Err(error);
     }
     Ok(())
 }
@@ -426,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn session_export_writes_indexed_sessions_and_fails_on_absent_ids() {
+    fn session_export_fails_before_writing_when_any_selector_is_absent() {
         let store = Store::open_in_memory().unwrap();
         let present = crate::types::test_support::session("present");
         store.insert_session(&present).unwrap();
@@ -454,9 +451,7 @@ mod tests {
             error.to_string(),
             "sessions are not in the local index: absent, source=codex source_id=absent-native"
         );
-        let written = fs::read_to_string(&path).unwrap();
-        assert!(written.contains("present"));
-        assert!(!written.contains("keep"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
 
         let only_absent_path = dir.path().join("only-absent.jsonl");
         let error = export_selected_sessions(
@@ -495,5 +490,24 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("--include must include messages"));
         assert!(!bad_flag_path.exists());
+
+        export_selected_sessions(
+            &store,
+            &sources,
+            vec!["present".to_string()],
+            None,
+            None,
+            None,
+            SessionExportFormat::Jsonl,
+            Some("metadata,messages"),
+            Some(&path),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("present"));
+        assert!(!written.contains("keep"));
     }
 }
