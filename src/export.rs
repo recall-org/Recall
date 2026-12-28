@@ -531,8 +531,9 @@ fn visit_export_sessions(
         )
     } else {
         for id in &options.session_ids {
-            let session =
-                store.get_session_by_id(id)?.ok_or_else(|| anyhow!("session not found: {id}"))?;
+            let session = store
+                .get_session_by_id(id)?
+                .ok_or_else(|| anyhow!("session is not in the local index: {id}"))?;
             visit(session)?;
         }
         Ok(())

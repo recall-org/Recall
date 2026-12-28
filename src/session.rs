@@ -92,10 +92,10 @@ pub(crate) fn cmd_session(command: SessionCommands) -> Result<()> {
             ids,
             source.as_deref(),
             source_id.as_deref(),
-            ids_file,
+            ids_file.as_deref(),
             format,
             include.as_deref(),
-            output,
+            output.as_deref(),
             reject_secrets,
             redact_secrets,
             strip_host_paths,
@@ -216,26 +216,8 @@ fn resolve_session_ref(
     sources: &[(String, String)],
     selector: &SessionSelector,
 ) -> Result<Session> {
-    match (selector.id.as_deref(), selector.source.as_deref(), selector.source_id.as_deref()) {
-        (Some(id), None, None) => {
-            store.get_session_by_id(id)?.ok_or_else(|| anyhow::anyhow!("session not found: {id}"))
-        }
-        (None, Some(source), Some(source_id)) => {
-            let source = crate::query::resolve_source_id(source, sources)?;
-            store.get_session_by_source_id(&source, source_id)?.ok_or_else(|| {
-                anyhow::anyhow!("session not found: source={source} source_id={source_id}")
-            })
-        }
-        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
-            anyhow::bail!("use either --id or --source with --source-id, not both")
-        }
-        (None, Some(_), None) | (None, None, Some(_)) => {
-            anyhow::bail!("--source and --source-id must be provided together")
-        }
-        (None, None, None) => {
-            anyhow::bail!("missing session selector: pass --id or --source with --source-id")
-        }
-    }
+    lookup_local_session(store, sources, selector)?
+        .map_err(|target| anyhow::anyhow!("session not found: {target}"))
 }
 
 fn read_ids_file(path: &Path) -> Result<Vec<String>> {
@@ -254,22 +236,26 @@ fn resolve_session_refs(
     mut ids: Vec<String>,
     source_filter: Option<&str>,
     source_id: Option<&str>,
-    ids_file: Option<PathBuf>,
-) -> Result<Vec<Session>> {
+    ids_file: Option<&Path>,
+) -> Result<(Vec<Session>, Vec<String>)> {
     if let Some(path) = ids_file {
-        ids.extend(read_ids_file(&path)?);
+        ids.extend(read_ids_file(path)?);
     }
 
     let mut sessions = Vec::new();
+    let mut missing = Vec::new();
     for id in ids {
-        sessions.push(resolve_session_ref(
+        match lookup_local_session(
             store,
             sources,
             &SessionSelector { id: Some(id), source: None, source_id: None },
-        )?);
+        )? {
+            Ok(session) => sessions.push(session),
+            Err(target) => missing.push(target),
+        }
     }
     if source_filter.is_some() || source_id.is_some() {
-        sessions.push(resolve_session_ref(
+        match lookup_local_session(
             store,
             sources,
             &SessionSelector {
@@ -277,9 +263,45 @@ fn resolve_session_refs(
                 source: source_filter.map(str::to_string),
                 source_id: source_id.map(str::to_string),
             },
-        )?);
+        )? {
+            Ok(session) => sessions.push(session),
+            Err(target) => missing.push(target),
+        }
     }
-    Ok(sessions)
+    Ok((sessions, missing))
+}
+
+fn lookup_local_session(
+    store: &Store,
+    sources: &[(String, String)],
+    selector: &SessionSelector,
+) -> Result<std::result::Result<Session, String>> {
+    match (selector.id.as_deref(), selector.source.as_deref(), selector.source_id.as_deref()) {
+        (Some(id), None, None) => Ok(store.get_session_by_id(id)?.ok_or_else(|| id.to_owned())),
+        (None, Some(source), Some(source_id)) => {
+            let source = crate::query::resolve_source_id(source, sources)?;
+            Ok(store
+                .get_session_by_source_id(&source, source_id)?
+                .ok_or_else(|| format!("source={source} source_id={source_id}")))
+        }
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            anyhow::bail!("use either --id or --source with --source-id, not both")
+        }
+        (None, Some(_), None) | (None, None, Some(_)) => {
+            anyhow::bail!("--source and --source-id must be provided together")
+        }
+        (None, None, None) => {
+            anyhow::bail!("missing session selector: pass --id or --source with --source-id")
+        }
+    }
+}
+
+fn local_index_absence(missing: &[String]) -> Option<anyhow::Error> {
+    match missing {
+        [] => None,
+        [id] => Some(anyhow::anyhow!("session is not in the local index: {id}")),
+        ids => Some(anyhow::anyhow!("sessions are not in the local index: {}", ids.join(", "))),
+    }
 }
 
 fn session_ref_json(session: &Session) -> serde_json::Value {
