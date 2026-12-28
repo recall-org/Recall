@@ -6,18 +6,53 @@ pub(super) fn cmd_session_export(
     ids: Vec<String>,
     source_filter: Option<&str>,
     source_id: Option<&str>,
-    ids_file: Option<PathBuf>,
+    ids_file: Option<&Path>,
     format: SessionExportFormat,
     include: Option<&str>,
-    output: Option<PathBuf>,
+    output: Option<&Path>,
     reject_secrets: bool,
     redact_secrets: bool,
     strip_host_paths: bool,
 ) -> Result<()> {
     let store = Store::open()?;
     let sources = adapters::source_labels();
+    export_selected_sessions(
+        &store,
+        &sources,
+        ids,
+        source_filter,
+        source_id,
+        ids_file,
+        format,
+        include,
+        output,
+        reject_secrets,
+        redact_secrets,
+        strip_host_paths,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "Keep the existing command arguments together")]
+fn export_selected_sessions(
+    store: &Store,
+    sources: &[(String, String)],
+    ids: Vec<String>,
+    source_filter: Option<&str>,
+    source_id: Option<&str>,
+    ids_file: Option<&Path>,
+    format: SessionExportFormat,
+    include: Option<&str>,
+    output: Option<&Path>,
+    reject_secrets: bool,
+    redact_secrets: bool,
+    strip_host_paths: bool,
+) -> Result<()> {
     let (sessions, missing) =
-        resolve_session_refs(&store, &sources, ids, source_filter, source_id, ids_file)?;
+        resolve_session_refs(store, sources, ids, source_filter, source_id, ids_file)?;
+    let includes = match format {
+        SessionExportFormat::Jsonl => crate::export::parse_export_includes(include)?,
+        SessionExportFormat::Text => ExportIncludes::full(),
+    };
     if sessions.is_empty() {
         if let Some(error) = local_index_absence(&missing) {
             return Err(error);
@@ -36,21 +71,15 @@ pub(super) fn cmd_session_export(
                 scope: ProjectScope::Global,
                 thread_role: None,
                 limit: None,
-                includes: crate::export::parse_export_includes(include)?,
+                includes,
             };
             if let Some(path) = output {
-                write_jsonl_file_with_transform(
-                    &store,
-                    &options,
-                    &path,
-                    reject_secrets,
-                    transform,
-                )?;
+                write_jsonl_file_with_transform(store, &options, path, reject_secrets, transform)?;
             } else {
                 let stdout = std::io::stdout();
                 let handle = stdout.lock();
                 crate::export::write_jsonl_with_transform(
-                    &store,
+                    store,
                     &options,
                     handle,
                     reject_secrets,
@@ -91,7 +120,7 @@ pub(super) fn cmd_session_export(
             }
             snapshot.commit()?;
             if let Some(path) = output {
-                write_file_atomically(&path, |file| Ok(file.write_all(content.as_bytes())?))?;
+                write_file_atomically(path, |file| Ok(file.write_all(content.as_bytes())?))?;
             } else {
                 print!("{content}");
             }
@@ -394,5 +423,77 @@ mod tests {
         );
         assert!(raw_plain.contains(&secret));
         assert!(raw_plain.contains("Directory: /work/acme/api\n"));
+    }
+
+    #[test]
+    fn session_export_writes_indexed_sessions_and_fails_on_absent_ids() {
+        let store = Store::open_in_memory().unwrap();
+        let present = crate::types::test_support::session("present");
+        store.insert_session(&present).unwrap();
+        let sources = [("codex".to_string(), "Codex".to_string())];
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.jsonl");
+        fs::write(&path, "keep").unwrap();
+        let error = export_selected_sessions(
+            &store,
+            &sources,
+            vec!["absent".to_string(), "present".to_string()],
+            Some("Codex"),
+            Some("absent-native"),
+            None,
+            SessionExportFormat::Jsonl,
+            Some("metadata,messages"),
+            Some(&path),
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "sessions are not in the local index: absent, source=codex source_id=absent-native"
+        );
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("present"));
+        assert!(!written.contains("keep"));
+
+        let only_absent_path = dir.path().join("only-absent.jsonl");
+        let error = export_selected_sessions(
+            &store,
+            &sources,
+            vec!["absent".to_string()],
+            None,
+            None,
+            None,
+            SessionExportFormat::Jsonl,
+            Some("metadata,messages"),
+            Some(&only_absent_path),
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "session is not in the local index: absent");
+        assert!(!only_absent_path.exists());
+
+        let bad_flag_path = dir.path().join("bad-flag.jsonl");
+        let error = export_selected_sessions(
+            &store,
+            &sources,
+            vec!["absent".to_string(), "present".to_string()],
+            None,
+            None,
+            None,
+            SessionExportFormat::Jsonl,
+            Some("metadata"),
+            Some(&bad_flag_path),
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--include must include messages"));
+        assert!(!bad_flag_path.exists());
     }
 }
