@@ -169,6 +169,7 @@ pub(super) fn resolve_confer_peers_for_host(
                             if existing.room_name.is_none() {
                                 existing.room_name.clone_from(&room_name);
                             }
+                            existing.from_free_text = false;
                             continue;
                         }
 
@@ -185,6 +186,7 @@ pub(super) fn resolve_confer_peers_for_host(
                             if existing.seat_name.is_none() && !seat_name.is_empty() {
                                 existing.seat_name = Some(seat_name);
                             }
+                            existing.from_free_text = false;
                             continue;
                         }
 

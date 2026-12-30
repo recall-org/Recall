@@ -497,3 +497,45 @@ fn downward_expansion_does_not_climb_to_parent_or_sibling_sessions() {
     let ids: HashSet<&str> = expanded.sessions.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, HashSet::from(["b-down", "d-down"]));
 }
+
+#[test]
+fn downward_expansion_reads_compressed_exec_confer_payload_and_keeps_confirmed_unresolved_seat() {
+    let store = store();
+    let room_id = "88888888-8888-8888-8888-888888888888";
+    let host = make_session("host-exec", "codex", "host-exec-src", "Host Exec");
+    let peer = make_session("peer-exec", "claude-code", "peer-exec-src", "Peer Exec");
+
+    let mut ev1 = crate::types::test_support::session_event("command");
+    ev1.event_seq = 0;
+    ev1.name = Some("exec".into());
+    ev1.attrs_json = Some(format!(r#"{{"room_id":"{room_id}"}}"#));
+
+    let mut ev2 = crate::types::test_support::session_event("tool_result");
+    ev2.event_seq = 1;
+    ev2.name = None;
+    ev2.summary = Some("claude --resume unindexed-seat-id".into());
+
+    persist_session(&store, &host, &[ev1, ev2], &SessionTopologyWrite::none());
+    persist_session(&store, &peer, &[], &SessionTopologyWrite::none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let rooms_path = dir.path().join("rooms.json");
+    fs::write(
+        &rooms_path,
+        format!(
+            r#"{{"schema_version":3,"rooms":[{{"id":"{room_id}","name":"Exec Room","seats":[
+                {{"name":"indexed","agent":"claude","native_session_id":"peer-exec-src"}},
+                {{"name":"missing","agent":"claude","native_session_id":"unindexed-seat-id"}}
+            ]}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    let expanded = expand_downward_with_confer_path(&store, &[host], Some(&rooms_path)).unwrap();
+    let ids: HashSet<&str> = expanded.sessions.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, HashSet::from(["host-exec", "peer-exec"]));
+    assert!(expanded.unresolved.iter().any(|u| {
+        u.reason == UnresolvedReason::NotIndexed
+            && u.source_id.as_deref() == Some("unindexed-seat-id")
+    }));
+}

@@ -198,30 +198,46 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        let mut stmt = self.conn.prepare(
-            "SELECT event_seq, timestamp, kind, actor, name, status, target,
-                    message_seq, summary, source_path, source_event_id, tool_call_id,
-                    is_meta, visibility, attrs_json, parser_version, id
-             FROM session_events
-             WHERE session_id = ?1
-               AND (
-                   name LIKE '%confer%'
-                   OR name = 'call_mcp_tool'
-                   OR target LIKE '%confer%'
-                   OR (tool_call_id IS NOT NULL AND tool_call_id IN (
-                       SELECT tool_call_id FROM session_events
-                       WHERE session_id = ?1
-                         AND tool_call_id IS NOT NULL
-                         AND (name LIKE '%confer%' OR name = 'call_mcp_tool' OR target LIKE '%confer%')
-                   ))
-                   OR summary LIKE '%confer%' OR summary LIKE '%room_id%' OR summary LIKE '%resume%'
-                   OR attrs_json LIKE '%confer%' OR attrs_json LIKE '%room_id%' OR attrs_json LIKE '%resume%'
-               )
-             ORDER BY event_seq ASC",
-        )?;
+        let sql = if has_payload_state {
+            "SELECT e.event_seq, e.timestamp, e.kind, e.actor, e.name, e.status, e.target,
+                    e.message_seq, e.summary, e.source_path, e.source_event_id, e.tool_call_id,
+                    e.is_meta, e.visibility, e.attrs_json, e.parser_version,
+                    e.payload_state, p.codec_version, p.raw_bytes, p.raw_digest, p.body, e.id
+             FROM session_events e
+             LEFT JOIN session_event_payloads p ON p.event_id = e.id
+             WHERE e.session_id = ?1
+             ORDER BY e.event_seq ASC"
+        } else {
+            "SELECT e.event_seq, e.timestamp, e.kind, e.actor, e.name, e.status, e.target,
+                    e.message_seq, e.summary, e.source_path, e.source_event_id, e.tool_call_id,
+                    e.is_meta, e.visibility, e.attrs_json, e.parser_version,
+                    0, NULL, NULL, NULL, NULL, e.id
+             FROM session_events e
+             WHERE e.session_id = ?1
+             ORDER BY e.event_seq ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(rusqlite::params![session_id], |row| {
+            let event_id: i64 = row.get(21)?;
             let (attrs_json, summary) = if has_payload_state {
-                payload::read(&self.conn, row.get(16)?)?
+                let digest = row.get_ref(19)?.as_blob_or_null()?;
+                let body = row.get_ref(20)?.as_blob_or_null()?;
+                payload::decode_row_payload(
+                    row.get(16)?,
+                    row.get(14)?,
+                    row.get(8)?,
+                    row.get(17)?,
+                    row.get(18)?,
+                    digest,
+                    body,
+                )
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        20,
+                        rusqlite::types::Type::Blob,
+                        format!("event {event_id} payload: {error:#}").into(),
+                    )
+                })?
             } else {
                 (row.get(14)?, row.get(8)?)
             };
