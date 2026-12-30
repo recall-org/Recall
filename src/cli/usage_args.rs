@@ -24,15 +24,29 @@ pub(crate) struct UsageArgs {
     #[arg(
         long,
         help = "Filter by a path, owner/repo, a remote URL, or all",
-        conflicts_with = "projects"
+        conflicts_with_all = ["projects", "sessions_file"]
     )]
     pub(crate) project: Option<String>,
     #[arg(
         long,
         help = "Group usage by project",
-        conflicts_with_all = ["card", "project"]
+        conflicts_with_all = ["card", "project", "sessions_file"]
     )]
     pub(crate) projects: bool,
+    #[arg(
+        long,
+        requires = "json",
+        conflicts_with_all = ["year", "project", "projects", "card"],
+        value_name = "PATH",
+        help = "Read JSONL session selectors from a file or - for stdin"
+    )]
+    pub(crate) sessions_file: Option<String>,
+    #[arg(
+        long,
+        requires = "sessions_file",
+        help = "Expand session seeds downward across native subagents and Confer peers"
+    )]
+    pub(crate) related: bool,
     #[arg(long, help = "Print a shareable usage stats card")]
     pub(crate) card: bool,
     #[arg(

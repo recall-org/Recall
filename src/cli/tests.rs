@@ -95,6 +95,18 @@ fn usage_cli_flags_enforce_conflicts_and_requirements() {
     assert!(Cli::try_parse_from(["recall", "usage", "--projects", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["recall", "usage", "--project", "acme/app", "--json"]).is_ok());
     assert!(
+        Cli::try_parse_from([
+            "recall",
+            "usage",
+            "--json",
+            "--no-sync",
+            "--sessions-file",
+            "-",
+            "--related",
+        ])
+        .is_ok()
+    );
+    assert!(
         Cli::try_parse_from(["recall", "usage", "--card", "--project", ".", "--period", "all"])
             .is_ok()
     );
@@ -106,6 +118,11 @@ fn usage_cli_flags_enforce_conflicts_and_requirements() {
         &["recall", "usage", "--source", "codex", "--card"][..],
         &["recall", "usage", "--time", "7d", "--card"][..],
         &["recall", "usage", "--period", "all"][..],
+        &["recall", "usage", "--sessions-file", "-"][..],
+        &["recall", "usage", "--json", "--related"][..],
+        &["recall", "usage", "--json", "--sessions-file", "-", "--project", "acme/app"][..],
+        &["recall", "usage", "--json", "--sessions-file", "-", "--projects"][..],
+        &["recall", "usage", "--json", "--sessions-file", "-", "--year", "2026"][..],
     ] {
         let Err(error) = Cli::try_parse_from(invalid) else {
             panic!("accepted invalid usage args: {invalid:?}");

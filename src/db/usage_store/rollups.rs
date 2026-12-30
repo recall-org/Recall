@@ -351,4 +351,111 @@ impl Store {
             }
         })
     }
+
+    pub(crate) fn shared_external_usage_event_count(
+        &self,
+        sources: Option<&[String]>,
+        after_millis: Option<i64>,
+        session_ids: &HashSet<String>,
+    ) -> Result<usize> {
+        if session_ids.is_empty() {
+            return Ok(0);
+        }
+        if self.usage_index_ready()? {
+            let ids: Vec<&str> = session_ids.iter().map(String::as_str).collect();
+            let mut internal_counted_groups: HashSet<String> = HashSet::new();
+            for chunk in ids.chunks(500) {
+                let placeholders =
+                    (1..=chunk.len()).map(|idx| format!("?{idx}")).collect::<Vec<_>>().join(", ");
+                let sql = format!(
+                    "SELECT DISTINCT dedup_group
+                     FROM usage_event_ownership
+                     WHERE ownership = 1 AND dedup_group IS NOT NULL AND session_id IN ({placeholders})"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let params: Vec<&dyn rusqlite::types::ToSql> =
+                    chunk.iter().map(|id| id as &dyn rusqlite::types::ToSql).collect();
+                let rows = stmt.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
+                for group in rows {
+                    internal_counted_groups.insert(group?);
+                }
+            }
+
+            let mut external_count = 0usize;
+            for chunk in ids.chunks(500) {
+                let placeholders =
+                    (1..=chunk.len()).map(|idx| format!("?{idx}")).collect::<Vec<_>>().join(", ");
+                let mut sql = format!(
+                    "SELECT o.dedup_group
+                     FROM usage_event_ownership o
+                     JOIN usage_events u ON u.id = o.event_id
+                     WHERE o.ownership = 3 AND o.session_id IN ({placeholders})"
+                );
+                let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = chunk
+                    .iter()
+                    .map(|id| Box::new((*id).to_string()) as Box<dyn rusqlite::types::ToSql>)
+                    .collect();
+                let mut idx = chunk.len() + 1;
+                if let Some(cutoff) = after_millis {
+                    write!(sql, " AND u.timestamp >= ?{idx}")?;
+                    params.push(Box::new(cutoff));
+                    idx += 1;
+                }
+                push_source_filter(&mut sql, &mut params, idx, "u.source", sources);
+                let param_refs: Vec<&dyn rusqlite::types::ToSql> =
+                    params.iter().map(AsRef::as_ref).collect();
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows =
+                    stmt.query_map(param_refs.as_slice(), |row| row.get::<_, Option<String>>(0))?;
+                for group in rows {
+                    let group = group?;
+                    let counted_internally =
+                        group.as_deref().is_some_and(|g| internal_counted_groups.contains(g));
+                    if !counted_internally {
+                        external_count += 1;
+                    }
+                }
+            }
+            return Ok(external_count);
+        }
+
+        let mut internal_counted_groups: HashSet<String> = HashSet::new();
+        let mut other_session_groups: Vec<Option<String>> = Vec::new();
+        self.fold_usage_ownership(sources, (), |(), event, ownership| {
+            let group = super::dedup_group_key_from_parts(
+                &event.source,
+                &event.event_key,
+                event.timestamp,
+                &event.provider,
+                &event.model,
+                [
+                    event.input_tokens,
+                    event.output_tokens,
+                    event.cache_read_tokens,
+                    event.cache_write_tokens,
+                    event.reasoning_tokens,
+                ],
+            );
+            if !session_ids.contains(&event.session_id) {
+                return;
+            }
+            match ownership {
+                UsageOwnership::Counted => {
+                    if let Some(g) = group {
+                        internal_counted_groups.insert(g);
+                    }
+                }
+                UsageOwnership::OtherSession
+                    if after_millis.is_none_or(|cutoff| event.timestamp >= cutoff) =>
+                {
+                    other_session_groups.push(group);
+                }
+                UsageOwnership::OtherSession | UsageOwnership::Duplicate => {}
+            }
+        })?;
+        Ok(other_session_groups
+            .into_iter()
+            .filter(|g| g.as_deref().is_none_or(|k| !internal_counted_groups.contains(k)))
+            .count())
+    }
 }

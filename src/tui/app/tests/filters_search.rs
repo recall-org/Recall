@@ -334,6 +334,7 @@ fn projects_drilldown_and_esc_reanchors_by_selected_project_key() {
     fn empty_usage_report() -> UsageReport {
         UsageReport {
             scope: None,
+            coverage: None,
             summary: UsageSummary {
                 events: 0,
                 sessions: 0,

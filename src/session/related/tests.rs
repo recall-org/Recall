@@ -388,4 +388,112 @@ fn confer_text_scan_handles_multibyte_utf8_across_window_boundary() {
     assert_eq!(graph.related[0].via.as_deref(), Some("confer"));
     assert_eq!(graph.related[0].role_label.as_deref(), Some("reviewer"));
     assert_eq!(graph.related[0].display_title, "Peer UTF8");
+    assert!(graph.unresolved.is_empty());
+}
+
+#[test]
+fn confer_peer_descendants_expand_recursively_and_report_unresolved_seats() {
+    let store = store();
+    let room1 = "66666666-6666-6666-6666-666666666666";
+    let room2 = "77777777-7777-7777-7777-777777777777";
+    let root = make_session("root-r", "codex", "root-r-src", "Root");
+    let peer1 = make_session("peer-r1", "codex", "peer-r1-src", "Peer 1");
+    let peer1_sub = make_session("peer-r1-sub", "codex", "peer-r1-sub-src", "Peer 1 Sub");
+    let peer2 = make_session("peer-r2", "claude-code", "peer-r2-src", "Nested Peer 2");
+
+    let mut root_ev = crate::types::test_support::session_event("tool_call");
+    root_ev.event_seq = 0;
+    root_ev.name = Some("mcp__confer__create_room".into());
+    root_ev.attrs_json = Some(format!(r#"{{"room_id":"{room1}"}}"#));
+
+    let mut peer1_ev = crate::types::test_support::session_event("tool_call");
+    peer1_ev.event_seq = 0;
+    peer1_ev.name = Some("mcp__confer__create_room".into());
+    peer1_ev.attrs_json = Some(format!(r#"{{"room_id":"{room2}"}}"#));
+
+    persist_session(&store, &root, &[root_ev], &SessionTopologyWrite::none());
+    persist_session(&store, &peer1, &[peer1_ev], &SessionTopologyWrite::none());
+    persist_session(
+        &store,
+        &peer1_sub,
+        &[],
+        &SessionTopologyWrite {
+            thread_role: Some(ThreadRole::Subagent),
+            parents: &[ParentLink {
+                relation: ParentRelation::Spawn,
+                source: "codex".into(),
+                source_id: "peer-r1-src".into(),
+                parent_action_id: None,
+            }],
+            parser_version: Some(1),
+        },
+    );
+    persist_session(&store, &peer2, &[], &SessionTopologyWrite::none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let rooms_path = dir.path().join("rooms.json");
+    fs::write(
+        &rooms_path,
+        format!(
+            r#"{{"schema_version":3,"rooms":[
+                {{"id":"{room1}","name":"Outer","seats":[
+                    {{"name":"codex-seat","agent":"codex","native_session_id":"peer-r1-src"}},
+                    {{"name":"missing-seat","agent":"cursor","native_session_id":null}},
+                    {{"name":"unsynced-seat","agent":"claude","native_session_id":"not-in-db"}}
+                ]}},
+                {{"id":"{room2}","name":"Nested","seats":[
+                    {{"name":"nested-claude","agent":"claude","native_session_id":"peer-r2-src"}},
+                    {{"name":"cycle-back","agent":"codex","native_session_id":"root-r-src"}}
+                ]}}
+            ]}}"#
+        ),
+    )
+    .unwrap();
+
+    let graph = RelatedSessionGraph::for_session_with_confer_path(&store, &root, Some(&rooms_path))
+        .unwrap();
+    let ids: HashSet<&str> = graph.related.iter().map(|r| r.session.id.as_str()).collect();
+    assert_eq!(ids, HashSet::from(["peer-r1", "peer-r1-sub", "peer-r2"]));
+    assert_eq!(graph.unresolved.len(), 2);
+    assert!(graph.unresolved.iter().any(|u| {
+        u.reason == UnresolvedReason::MissingNativeId
+            && u.role_label.as_deref() == Some("missing-seat")
+    }));
+    assert!(graph.unresolved.iter().any(|u| {
+        u.reason == UnresolvedReason::NotIndexed && u.source_id.as_deref() == Some("not-in-db")
+    }));
+}
+
+#[test]
+fn downward_expansion_does_not_climb_to_parent_or_sibling_sessions() {
+    let store = store();
+    let parent = make_session("p-down", "codex", "p-down-src", "Parent");
+    let seed_b = make_session("b-down", "codex", "b-down-src", "Seed B");
+    let sibling_c = make_session("c-down", "codex", "c-down-src", "Sibling C");
+    let child_d = make_session("d-down", "codex", "d-down-src", "Child D");
+
+    persist_session(&store, &parent, &[], &SessionTopologyWrite::none());
+    for (sess, parent_src) in
+        [(&seed_b, "p-down-src"), (&sibling_c, "p-down-src"), (&child_d, "b-down-src")]
+    {
+        persist_session(
+            &store,
+            sess,
+            &[],
+            &SessionTopologyWrite {
+                thread_role: Some(ThreadRole::Subagent),
+                parents: &[ParentLink {
+                    relation: ParentRelation::Spawn,
+                    source: "codex".into(),
+                    source_id: parent_src.into(),
+                    parent_action_id: None,
+                }],
+                parser_version: Some(1),
+            },
+        );
+    }
+
+    let expanded = expand_downward_with_confer_path(&store, &[seed_b], None).unwrap();
+    let ids: HashSet<&str> = expanded.sessions.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, HashSet::from(["b-down", "d-down"]));
 }

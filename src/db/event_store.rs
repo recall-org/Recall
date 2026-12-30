@@ -187,6 +187,77 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub(crate) fn list_confer_signal_events_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionEventRecord>> {
+        let _snapshot =
+            self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
+        let has_payload_state: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_events') WHERE name='payload_state')",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT event_seq, timestamp, kind, actor, name, status, target,
+                    message_seq, summary, source_path, source_event_id, tool_call_id,
+                    is_meta, visibility, attrs_json, parser_version, id
+             FROM session_events
+             WHERE session_id = ?1
+               AND (
+                   name LIKE '%confer%'
+                   OR name = 'call_mcp_tool'
+                   OR target LIKE '%confer%'
+                   OR (tool_call_id IS NOT NULL AND tool_call_id IN (
+                       SELECT tool_call_id FROM session_events
+                       WHERE session_id = ?1
+                         AND tool_call_id IS NOT NULL
+                         AND (name LIKE '%confer%' OR name = 'call_mcp_tool' OR target LIKE '%confer%')
+                   ))
+                   OR summary LIKE '%confer%' OR summary LIKE '%room_id%' OR summary LIKE '%resume%'
+                   OR attrs_json LIKE '%confer%' OR attrs_json LIKE '%room_id%' OR attrs_json LIKE '%resume%'
+               )
+             ORDER BY event_seq ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |row| {
+            let (attrs_json, summary) = if has_payload_state {
+                payload::read(&self.conn, row.get(16)?)?
+            } else {
+                (row.get(14)?, row.get(8)?)
+            };
+            Ok(SessionEventRecord {
+                event_seq: row.get(0)?,
+                timestamp: row.get(1)?,
+                kind: row.get(2)?,
+                actor: row.get(3)?,
+                name: row.get(4)?,
+                status: row.get(5)?,
+                target: row.get(6)?,
+                message_seq: row.get(7)?,
+                summary,
+                source_path: row.get(9)?,
+                source_event_id: row.get(10)?,
+                tool_call_id: row.get(11)?,
+                is_meta: row.get(12)?,
+                visibility: row
+                    .get::<_, Option<String>>(13)?
+                    .as_deref()
+                    .and_then(EvidenceVisibility::parse),
+                attrs_json,
+                parser_version: row.get(15)?,
+                files: Vec::new(),
+                command_evidence_status: None,
+                exit_code: None,
+                started_at: None,
+                ended_at: None,
+                error_message: None,
+                truncated: false,
+                original_bytes: None,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub(crate) fn session_has_action_id(&self, session_id: &str, action_id: &str) -> Result<bool> {
         let trimmed = action_id.trim();
         if trimmed.is_empty() {

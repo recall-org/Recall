@@ -12,7 +12,8 @@ mod confer;
 #[cfg(test)]
 mod tests;
 
-use confer::resolve_confer_peers_for_host;
+pub(crate) use confer::map_confer_agent_to_source;
+use confer::{load_confer_rooms_file, resolve_confer_peers_for_host};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -44,10 +45,46 @@ pub(crate) struct RelatedSession {
     pub(crate) spawn_anchor: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UnresolvedReason {
+    MissingNativeId,
+    NotIndexed,
+    Ambiguous,
+    ResolverUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
+pub(crate) struct UnresolvedRelatedRef {
+    pub(crate) reason: UnresolvedReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) via: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) role_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) room_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RelatedSessionGraph {
     pub(crate) root: Session,
     pub(crate) related: Vec<RelatedSession>,
+    pub(crate) unresolved: Vec<UnresolvedRelatedRef>,
+}
+
+pub(crate) struct DownwardExpansion {
+    pub(crate) sessions: Vec<Session>,
+    pub(crate) unresolved: Vec<UnresolvedRelatedRef>,
+}
+
+struct RawExpansion {
+    raw_nodes: Vec<RawRelatedNode>,
+    host_events: HashMap<String, Vec<SessionEventRecord>>,
+    unresolved: Vec<UnresolvedRelatedRef>,
 }
 
 impl RelatedSessionGraph {
@@ -66,56 +103,15 @@ impl RelatedSessionGraph {
         confer_rooms_path: Option<&Path>,
     ) -> Result<Self> {
         let root = resolve_root_session(store, session)?;
-        let mut visited = HashSet::from([root.id.clone()]);
-        let mut queue = VecDeque::from([(root.id.clone(), 0)]);
-        let mut raw_nodes: Vec<RawRelatedNode> = Vec::new();
-        while let Some((parent_id, depth)) = queue.pop_front() {
-            for (relation, child) in store.child_subagent_links(&parent_id)? {
-                if !visited.insert(child.id.clone()) {
-                    continue;
-                }
-                let child_depth = depth + 1;
-                let rel = match relation {
-                    ParentRelation::Spawn => RelatedRelation::Spawn,
-                    ParentRelation::Fork | ParentRelation::Resume => RelatedRelation::Fork,
-                };
-                queue.push_back((child.id.clone(), child_depth));
-                raw_nodes.push(RawRelatedNode {
-                    session: child,
-                    parent_id: parent_id.clone(),
-                    depth: child_depth,
-                    relation: rel,
-                    via: None,
-                    role_label: None,
-                    room_id: None,
-                    room_name: None,
-                });
-            }
-        }
+        let expansion =
+            expand_raw_downward(store, std::slice::from_ref(&root), confer_rooms_path, true)?;
 
-        let hosts = std::iter::once((&root, 0))
-            .chain(raw_nodes.iter().map(|node| (&node.session, node.depth)));
-        let mut host_events = HashMap::new();
-        let mut peers = Vec::new();
-        for (host, depth) in hosts {
-            let events = store.list_session_events_for_session(&host.id)?;
-            peers.extend(resolve_confer_peers_for_host(
-                store,
-                host,
-                depth,
-                &events,
-                confer_rooms_path,
-                &mut visited,
-            )?);
-            host_events.insert(host.id.clone(), events);
-        }
-
-        let mut related = Vec::with_capacity(raw_nodes.len() + peers.len());
-        for node in raw_nodes.into_iter().chain(peers) {
+        let mut related = Vec::with_capacity(expansion.raw_nodes.len());
+        for node in expansion.raw_nodes {
             let spawn_anchor = resolve_spawn_anchors(
-                host_events.get(&node.parent_id).map_or(&[], Vec::as_slice),
+                expansion.host_events.get(&node.parent_id).map_or(&[], Vec::as_slice),
                 &node.session,
-                host_events.get(&node.session.id).map_or(&[], Vec::as_slice),
+                expansion.host_events.get(&node.session.id).map_or(&[], Vec::as_slice),
                 node.room_id.as_deref(),
             );
             let display_title = format_related_title(
@@ -135,8 +131,104 @@ impl RelatedSessionGraph {
             });
         }
 
-        Ok(Self { root, related })
+        Ok(Self { root, related, unresolved: expansion.unresolved })
     }
+}
+
+pub(crate) fn expand_downward(store: &Store, seeds: &[Session]) -> Result<DownwardExpansion> {
+    let confer_path = default_confer_rooms_path();
+    expand_downward_with_confer_path(store, seeds, confer_path.as_deref())
+}
+
+pub(crate) fn expand_downward_with_confer_path(
+    store: &Store,
+    seeds: &[Session],
+    confer_rooms_path: Option<&Path>,
+) -> Result<DownwardExpansion> {
+    let mut sessions = Vec::with_capacity(seeds.len());
+    let mut seen_seeds = HashSet::new();
+    for seed in seeds {
+        if seen_seeds.insert(seed.id.clone()) {
+            sessions.push(seed.clone());
+        }
+    }
+    let expansion = expand_raw_downward(store, &sessions, confer_rooms_path, false)?;
+    sessions.extend(expansion.raw_nodes.into_iter().map(|node| node.session));
+    Ok(DownwardExpansion { sessions, unresolved: expansion.unresolved })
+}
+
+fn expand_raw_downward(
+    store: &Store,
+    seeds: &[Session],
+    confer_rooms_path: Option<&Path>,
+    collect_full_events: bool,
+) -> Result<RawExpansion> {
+    let confer_rooms = load_confer_rooms_file(confer_rooms_path);
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    for seed in seeds {
+        if visited.insert(seed.id.clone()) {
+            queue.push_back((seed.clone(), 0usize));
+        }
+    }
+
+    let mut raw_nodes: Vec<RawRelatedNode> = Vec::new();
+    let mut host_events: HashMap<String, Vec<SessionEventRecord>> = HashMap::new();
+    let mut unresolved: Vec<UnresolvedRelatedRef> = Vec::new();
+    let mut seen_unresolved: HashSet<UnresolvedRelatedRef> = HashSet::new();
+
+    while let Some((current, depth)) = queue.pop_front() {
+        for (relation, child) in store.child_subagent_links(&current.id)? {
+            if !visited.insert(child.id.clone()) {
+                continue;
+            }
+            let child_depth = depth + 1;
+            let rel = match relation {
+                ParentRelation::Spawn => RelatedRelation::Spawn,
+                ParentRelation::Fork | ParentRelation::Resume => RelatedRelation::Fork,
+            };
+            queue.push_back((child.clone(), child_depth));
+            raw_nodes.push(RawRelatedNode {
+                session: child,
+                parent_id: current.id.clone(),
+                depth: child_depth,
+                relation: rel,
+                via: None,
+                role_label: None,
+                room_id: None,
+                room_name: None,
+            });
+        }
+
+        let events = if collect_full_events {
+            store.list_session_events_for_session(&current.id)?
+        } else {
+            store.list_confer_signal_events_for_session(&current.id)?
+        };
+        let confer_res = resolve_confer_peers_for_host(
+            store,
+            &current,
+            depth,
+            &events,
+            &confer_rooms,
+            &mut visited,
+        )?;
+        if collect_full_events {
+            host_events.insert(current.id.clone(), events);
+        }
+
+        for peer in confer_res.peers {
+            queue.push_back((peer.session.clone(), peer.depth));
+            raw_nodes.push(peer);
+        }
+        for item in confer_res.unresolved {
+            if seen_unresolved.insert(item.clone()) {
+                unresolved.push(item);
+            }
+        }
+    }
+
+    Ok(RawExpansion { raw_nodes, host_events, unresolved })
 }
 
 struct RawRelatedNode {
