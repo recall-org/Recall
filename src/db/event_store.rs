@@ -187,6 +187,93 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub(crate) fn list_confer_signal_events_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionEventRecord>> {
+        let _snapshot =
+            self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
+        let has_payload_state: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_events') WHERE name='payload_state')",
+            [],
+            |row| row.get(0),
+        )?;
+        let sql = if has_payload_state {
+            "SELECT e.event_seq, e.timestamp, e.kind, e.actor, e.name, e.status, e.target,
+                    e.message_seq, e.summary, e.source_path, e.source_event_id, e.tool_call_id,
+                    e.is_meta, e.visibility, e.attrs_json, e.parser_version,
+                    e.payload_state, p.codec_version, p.raw_bytes, p.raw_digest, p.body, e.id
+             FROM session_events e
+             LEFT JOIN session_event_payloads p ON p.event_id = e.id
+             WHERE e.session_id = ?1
+             ORDER BY e.event_seq ASC"
+        } else {
+            "SELECT e.event_seq, e.timestamp, e.kind, e.actor, e.name, e.status, e.target,
+                    e.message_seq, e.summary, e.source_path, e.source_event_id, e.tool_call_id,
+                    e.is_meta, e.visibility, e.attrs_json, e.parser_version,
+                    0, NULL, NULL, NULL, NULL, e.id
+             FROM session_events e
+             WHERE e.session_id = ?1
+             ORDER BY e.event_seq ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params![session_id], |row| {
+            let event_id: i64 = row.get(21)?;
+            let (attrs_json, summary) = if has_payload_state {
+                let digest = row.get_ref(19)?.as_blob_or_null()?;
+                let body = row.get_ref(20)?.as_blob_or_null()?;
+                payload::decode_row_payload(
+                    row.get(16)?,
+                    row.get(14)?,
+                    row.get(8)?,
+                    row.get(17)?,
+                    row.get(18)?,
+                    digest,
+                    body,
+                )
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        20,
+                        rusqlite::types::Type::Blob,
+                        format!("event {event_id} payload: {error:#}").into(),
+                    )
+                })?
+            } else {
+                (row.get(14)?, row.get(8)?)
+            };
+            Ok(SessionEventRecord {
+                event_seq: row.get(0)?,
+                timestamp: row.get(1)?,
+                kind: row.get(2)?,
+                actor: row.get(3)?,
+                name: row.get(4)?,
+                status: row.get(5)?,
+                target: row.get(6)?,
+                message_seq: row.get(7)?,
+                summary,
+                source_path: row.get(9)?,
+                source_event_id: row.get(10)?,
+                tool_call_id: row.get(11)?,
+                is_meta: row.get(12)?,
+                visibility: row
+                    .get::<_, Option<String>>(13)?
+                    .as_deref()
+                    .and_then(EvidenceVisibility::parse),
+                attrs_json,
+                parser_version: row.get(15)?,
+                files: Vec::new(),
+                command_evidence_status: None,
+                exit_code: None,
+                started_at: None,
+                ended_at: None,
+                error_message: None,
+                truncated: false,
+                original_bytes: None,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub(crate) fn session_has_action_id(&self, session_id: &str, action_id: &str) -> Result<bool> {
         let trimmed = action_id.trim();
         if trimmed.is_empty() {

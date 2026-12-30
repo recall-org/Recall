@@ -272,7 +272,7 @@ pub(super) enum UsageOwnership {
     OtherSession,
 }
 
-fn dedup_group_key_from_parts(
+pub(super) fn dedup_group_key_from_parts(
     source: &str,
     event_key: &str,
     timestamp: i64,

@@ -1,5 +1,6 @@
 mod annual;
 pub(crate) mod project;
+pub(crate) mod sessions;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -25,6 +26,7 @@ pub(crate) use project::{
 };
 #[cfg(test)]
 pub(crate) use project::{ProjectUsageSummary, build_dashboard_bundle_at};
+pub(crate) use sessions::{SessionSetCoverage, build_session_set_usage_report, read_session_seeds};
 
 #[derive(Debug, Clone)]
 pub(crate) struct UsageStart {
@@ -66,6 +68,23 @@ pub(crate) fn run_cli(args: UsageArgs) -> Result<()> {
             initial_scope,
             open_projects_tab: args.projects,
         }));
+    }
+
+    if let Some(sessions_file) = args.sessions_file.as_deref() {
+        if !args.no_sync {
+            run_usage_sync_job()?;
+        }
+        let store = Store::open_read_only_at(&Store::default_db_path()?)?;
+        let seeds = read_session_seeds(sessions_file)?;
+        let report = build_session_set_usage_report(
+            &store,
+            &seeds,
+            args.related,
+            resolved_sources.as_deref(),
+            time_range,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
     }
 
     if !args.no_sync {
@@ -198,6 +217,8 @@ pub(crate) struct PeriodUsage {
 pub(crate) struct UsageReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) scope: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) coverage: Option<SessionSetCoverage>,
     pub(crate) summary: UsageSummary,
     pub(crate) by_source: Vec<SourceUsage>,
     pub(crate) by_model: Vec<ModelUsage>,
@@ -333,6 +354,7 @@ impl UsageReportAccumulator {
 
         UsageReport {
             scope: None,
+            coverage: None,
             summary: UsageSummary {
                 events: self.total.events,
                 sessions: self.total.sessions.len(),

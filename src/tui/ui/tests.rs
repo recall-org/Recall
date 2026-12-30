@@ -167,6 +167,7 @@ fn usage_charts_render_today_daily_weekly_and_metric_toggles() {
 
     let report = UsageReport {
         scope: None,
+        coverage: None,
         summary: UsageSummary {
             events: 10,
             sessions: 10,

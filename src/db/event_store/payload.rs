@@ -64,21 +64,22 @@ pub(crate) fn read(
     })
 }
 
-fn read_checked(conn: &Connection, id: i64) -> Result<(Option<String>, Option<String>)> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT e.payload_state,e.attrs_json,e.summary,p.codec_version,p.raw_bytes,p.raw_digest,p.body
-         FROM session_events e LEFT JOIN session_event_payloads p ON p.event_id=e.id WHERE e.id=?1",
-    )?;
-    let mut rows = stmt.query([id])?;
-    let row = rows.next()?.context("missing event")?;
-    match row.get::<_, i64>(0)? {
-        0 => Ok((row.get(1)?, row.get(2)?)),
+pub(super) fn decode_row_payload(
+    state: i64,
+    inline_attrs: Option<String>,
+    inline_summary: Option<String>,
+    codec: Option<i64>,
+    raw_bytes: Option<i64>,
+    digest: Option<&[u8]>,
+    body: Option<&[u8]>,
+) -> Result<(Option<String>, Option<String>)> {
+    match state {
+        0 => Ok((inline_attrs, inline_summary)),
         1 => {
-            let codec: Option<i64> = row.get(3)?;
             ensure!(codec == Some(1), "missing payload or unsupported codec version {codec:?}");
-            let raw_bytes: u64 = row.get(4)?;
-            let digest: Vec<u8> = row.get(5)?;
-            let body = row.get_ref(6)?.as_blob()?;
+            let raw_bytes = u64::try_from(raw_bytes.context("missing payload raw_bytes")?)?;
+            let digest = digest.context("missing payload raw_digest")?;
+            let body = body.context("missing payload body")?;
             let mut decoder = zstd::stream::read::Decoder::new(body)?;
             decoder.window_log_max(23)?;
             let mut raw = Vec::new();
@@ -87,8 +88,28 @@ fn read_checked(conn: &Connection, id: i64) -> Result<(Option<String>, Option<St
             ensure!(Sha256::digest(&raw).as_slice() == digest, "payload digest mismatch");
             Ok(serde_json::from_slice(&raw)?)
         }
-        state => anyhow::bail!("unsupported payload state {state}"),
+        other => anyhow::bail!("unsupported payload state {other}"),
     }
+}
+
+fn read_checked(conn: &Connection, id: i64) -> Result<(Option<String>, Option<String>)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT e.payload_state,e.attrs_json,e.summary,p.codec_version,p.raw_bytes,p.raw_digest,p.body
+         FROM session_events e LEFT JOIN session_event_payloads p ON p.event_id=e.id WHERE e.id=?1",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let row = rows.next()?.context("missing event")?;
+    let digest = row.get_ref(5)?.as_blob_or_null()?;
+    let body = row.get_ref(6)?.as_blob_or_null()?;
+    decode_row_payload(
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        digest,
+        body,
+    )
 }
 
 impl super::Store {

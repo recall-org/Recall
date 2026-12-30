@@ -9,10 +9,34 @@ use crate::db::store::Store;
 use crate::types::{Session, SessionEventRecord};
 
 use super::commands::parse_resume_commands_in_text;
-use super::{RawRelatedNode, RelatedRelation};
+use super::{RawRelatedNode, RelatedRelation, UnresolvedReason, UnresolvedRelatedRef};
+
+pub(super) struct ConferResolution {
+    pub(super) peers: Vec<RawRelatedNode>,
+    pub(super) unresolved: Vec<UnresolvedRelatedRef>,
+}
+
+enum IndexedSessionLookup {
+    Found(Box<Session>),
+    NotIndexed,
+    Ambiguous,
+}
+
+pub(super) enum ConferRoomsLoad {
+    Loaded(ConferRoomsFile),
+    NotPresent,
+    Unavailable,
+}
+
+pub(super) fn load_confer_rooms_file(path: Option<&Path>) -> ConferRoomsLoad {
+    let Some(path) = path else {
+        return ConferRoomsLoad::NotPresent;
+    };
+    read_confer_rooms_file(path)
+}
 
 #[derive(Deserialize)]
-struct ConferRoomsFile {
+pub(super) struct ConferRoomsFile {
     #[serde(default)]
     version: Option<u32>,
     #[serde(default)]
@@ -48,6 +72,7 @@ struct ConferSeatBinding {
     room_name: Option<String>,
     seat_name: Option<String>,
     from_event: bool,
+    from_free_text: bool,
 }
 
 #[derive(Default)]
@@ -62,88 +87,133 @@ pub(super) fn resolve_confer_peers_for_host(
     host: &Session,
     host_depth: usize,
     events: &[SessionEventRecord],
-    confer_rooms_path: Option<&Path>,
+    confer_rooms: &ConferRoomsLoad,
     visited: &mut HashSet<String>,
-) -> anyhow::Result<Vec<RawRelatedNode>> {
+) -> anyhow::Result<ConferResolution> {
     let signals = extract_confer_signals(events);
     if signals.room_ids.is_empty() && signals.bindings.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ConferResolution { peers: Vec::new(), unresolved: Vec::new() });
     }
 
     let mut merged = signals.bindings;
-    if !signals.room_ids.is_empty()
-        && let Some(path) = confer_rooms_path
-        && let Some(rooms_file) = read_confer_rooms_file(path)
-    {
-        let room_set: HashSet<&str> = signals.room_ids.iter().map(String::as_str).collect();
-        for room in rooms_file.rooms {
-            if !room_set.contains(room.id.as_str()) {
-                continue;
-            }
-            let room_name =
-                room.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(String::from);
-            for seat in room.seats {
-                let Some(native_id) =
-                    seat.native_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let _ = &seat.model;
-                let source = map_confer_agent_to_source(&seat.agent);
-                let seat_name = seat.name.trim().to_string();
-
-                let existing_by_seat = merged.iter_mut().find(|b| {
-                    b.from_event
-                        && (b.room_id.is_none() || b.room_id.as_deref() == Some(room.id.as_str()))
-                        && b.seat_name
+    let mut unresolved = Vec::new();
+    if !signals.room_ids.is_empty() {
+        match confer_rooms {
+            ConferRoomsLoad::Loaded(rooms_file) => {
+                let room_set: HashSet<&str> = signals.room_ids.iter().map(String::as_str).collect();
+                for room in &rooms_file.rooms {
+                    if !room_set.contains(room.id.as_str()) {
+                        continue;
+                    }
+                    let room_name = room
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(String::from);
+                    for seat in &room.seats {
+                        let _ = &seat.model;
+                        let source = map_confer_agent_to_source(&seat.agent);
+                        let seat_name = seat.name.trim().to_string();
+                        let Some(native_id) = seat
+                            .native_session_id
                             .as_deref()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(&seat_name))
-                });
-                if let Some(existing) = existing_by_seat {
-                    if existing.room_id.is_none() {
-                        existing.room_id = Some(room.id.clone());
-                    }
-                    if existing.source != source || existing.native_session_id != native_id {
-                        eprintln!(
-                            "Warning: confer binding conflict for room {} seat {}: event {}:{} overrides rooms.json {}:{}",
-                            room.id,
-                            seat_name,
-                            existing.source,
-                            existing.native_session_id,
-                            source,
-                            native_id
-                        );
-                    }
-                    if existing.room_name.is_none() {
-                        existing.room_name.clone_from(&room_name);
-                    }
-                    continue;
-                }
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            let covered_by_event = merged.iter().any(|b| {
+                                b.from_event
+                                    && (b.room_id.is_none()
+                                        || b.room_id.as_deref() == Some(room.id.as_str()))
+                                    && b.seat_name
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&seat_name))
+                            });
+                            if !covered_by_event {
+                                unresolved.push(UnresolvedRelatedRef {
+                                    reason: UnresolvedReason::MissingNativeId,
+                                    via: Some("confer".to_string()),
+                                    source: (!source.is_empty()).then(|| source.to_string()),
+                                    source_id: None,
+                                    role_label: (!seat_name.is_empty()).then_some(seat_name),
+                                    room_id: Some(room.id.clone()),
+                                });
+                            }
+                            continue;
+                        };
 
-                let existing_by_id = merged
-                    .iter_mut()
-                    .find(|b| b.source == source && b.native_session_id == native_id);
-                if let Some(existing) = existing_by_id {
-                    if existing.room_id.is_none() {
-                        existing.room_id = Some(room.id.clone());
-                    }
-                    if existing.room_name.is_none() {
-                        existing.room_name.clone_from(&room_name);
-                    }
-                    if existing.seat_name.is_none() && !seat_name.is_empty() {
-                        existing.seat_name = Some(seat_name);
-                    }
-                    continue;
-                }
+                        let existing_by_seat = merged.iter_mut().find(|b| {
+                            b.from_event
+                                && (b.room_id.is_none()
+                                    || b.room_id.as_deref() == Some(room.id.as_str()))
+                                && b.seat_name
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&seat_name))
+                        });
+                        if let Some(existing) = existing_by_seat {
+                            if existing.room_id.is_none() {
+                                existing.room_id = Some(room.id.clone());
+                            }
+                            if existing.source != source || existing.native_session_id != native_id
+                            {
+                                eprintln!(
+                                    "Warning: confer binding conflict for room {} seat {}: event {}:{} overrides rooms.json {}:{}",
+                                    room.id,
+                                    seat_name,
+                                    existing.source,
+                                    existing.native_session_id,
+                                    source,
+                                    native_id
+                                );
+                            }
+                            if existing.room_name.is_none() {
+                                existing.room_name.clone_from(&room_name);
+                            }
+                            existing.from_free_text = false;
+                            continue;
+                        }
 
-                merged.push(ConferSeatBinding {
-                    source: source.to_string(),
-                    native_session_id: native_id.to_string(),
-                    room_id: Some(room.id.clone()),
-                    room_name: room_name.clone(),
-                    seat_name: (!seat_name.is_empty()).then_some(seat_name),
-                    from_event: false,
-                });
+                        let existing_by_id = merged
+                            .iter_mut()
+                            .find(|b| b.source == source && b.native_session_id == native_id);
+                        if let Some(existing) = existing_by_id {
+                            if existing.room_id.is_none() {
+                                existing.room_id = Some(room.id.clone());
+                            }
+                            if existing.room_name.is_none() {
+                                existing.room_name.clone_from(&room_name);
+                            }
+                            if existing.seat_name.is_none() && !seat_name.is_empty() {
+                                existing.seat_name = Some(seat_name);
+                            }
+                            existing.from_free_text = false;
+                            continue;
+                        }
+
+                        merged.push(ConferSeatBinding {
+                            source: source.to_string(),
+                            native_session_id: native_id.to_string(),
+                            room_id: Some(room.id.clone()),
+                            room_name: room_name.clone(),
+                            seat_name: (!seat_name.is_empty()).then_some(seat_name),
+                            from_event: false,
+                            from_free_text: false,
+                        });
+                    }
+                }
+            }
+            ConferRoomsLoad::NotPresent => {}
+            ConferRoomsLoad::Unavailable => {
+                for room_id in &signals.room_ids {
+                    unresolved.push(UnresolvedRelatedRef {
+                        reason: UnresolvedReason::ResolverUnavailable,
+                        via: Some("confer".to_string()),
+                        source: None,
+                        source_id: None,
+                        role_label: None,
+                        room_id: Some(room_id.clone()),
+                    });
+                }
             }
         }
     }
@@ -155,11 +225,36 @@ pub(super) fn resolve_confer_peers_for_host(
         {
             binding.room_name = signals.room_names.get(room_id).cloned();
         }
-        let Some(peer_session) =
-            resolve_indexed_session(store, &binding.source, &binding.native_session_id)?
-        else {
-            continue;
-        };
+        let peer_session =
+            match resolve_indexed_session(store, &binding.source, &binding.native_session_id)? {
+                IndexedSessionLookup::Found(session) => *session,
+                IndexedSessionLookup::NotIndexed => {
+                    if !binding.from_free_text {
+                        unresolved.push(UnresolvedRelatedRef {
+                            reason: UnresolvedReason::NotIndexed,
+                            via: Some("confer".to_string()),
+                            source: Some(binding.source),
+                            source_id: Some(binding.native_session_id),
+                            role_label: binding.seat_name,
+                            room_id: binding.room_id,
+                        });
+                    }
+                    continue;
+                }
+                IndexedSessionLookup::Ambiguous => {
+                    if !binding.from_free_text {
+                        unresolved.push(UnresolvedRelatedRef {
+                            reason: UnresolvedReason::Ambiguous,
+                            via: Some("confer".to_string()),
+                            source: Some(binding.source),
+                            source_id: Some(binding.native_session_id),
+                            role_label: binding.seat_name,
+                            room_id: binding.room_id,
+                        });
+                    }
+                    continue;
+                }
+            };
         if !visited.insert(peer_session.id.clone()) {
             continue;
         }
@@ -174,31 +269,44 @@ pub(super) fn resolve_confer_peers_for_host(
             room_name: binding.room_name,
         });
     }
-    Ok(peers)
+    Ok(ConferResolution { peers, unresolved })
 }
 
-fn read_confer_rooms_file(path: &Path) -> Option<ConferRoomsFile> {
-    let raw = fs::read_to_string(path).ok()?;
-    let parsed: ConferRoomsFile = serde_json::from_str(&raw).ok()?;
+fn read_confer_rooms_file(path: &Path) -> ConferRoomsLoad {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ConferRoomsLoad::NotPresent;
+        }
+        Err(_) => return ConferRoomsLoad::Unavailable,
+    };
+    let Ok(parsed) = serde_json::from_str::<ConferRoomsFile>(&raw) else {
+        return ConferRoomsLoad::Unavailable;
+    };
     let schema = parsed.version.or(parsed.schema_version);
     if !matches!(schema, None | Some(1..=3)) {
-        return None;
+        return ConferRoomsLoad::Unavailable;
     }
-    Some(parsed)
+    ConferRoomsLoad::Loaded(parsed)
 }
 
 fn resolve_indexed_session(
     store: &Store,
     source: &str,
     source_id: &str,
-) -> anyhow::Result<Option<Session>> {
+) -> anyhow::Result<IndexedSessionLookup> {
     if let Some(session) = store.get_native_session(source, source_id)? {
-        return Ok(Some(session));
+        return Ok(IndexedSessionLookup::Found(Box::new(session)));
     }
-    Ok(store.get_session_by_source_id(source, source_id).ok().flatten())
+    match store.get_session_by_source_id(source, source_id) {
+        Ok(Some(session)) => Ok(IndexedSessionLookup::Found(Box::new(session))),
+        Ok(None) => Ok(IndexedSessionLookup::NotIndexed),
+        Err(err) if err.to_string().contains("ambiguous") => Ok(IndexedSessionLookup::Ambiguous),
+        Err(err) => Err(err),
+    }
 }
 
-fn map_confer_agent_to_source(agent: &str) -> &str {
+pub(crate) fn map_confer_agent_to_source(agent: &str) -> &str {
     match agent.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => "claude-code",
         "codex" => "codex",
@@ -314,6 +422,7 @@ fn scan_json_value(
                             room_name: effective_room_name.map(str::to_string),
                             seat_name: seat_name.clone(),
                             from_event: true,
+                            from_free_text: false,
                         },
                     );
                 }
@@ -400,6 +509,7 @@ fn scan_text_signals(
                     room_name: inherited_room_name.map(str::to_string),
                     seat_name: None,
                     from_event: true,
+                    from_free_text: true,
                 },
             );
         }
@@ -500,6 +610,7 @@ fn push_binding(list: &mut Vec<ConferSeatBinding>, candidate: ConferSeatBinding)
             existing.seat_name = candidate.seat_name;
         }
         existing.from_event |= candidate.from_event;
+        existing.from_free_text &= candidate.from_free_text;
     } else {
         list.push(candidate);
     }

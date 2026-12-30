@@ -337,6 +337,9 @@ fn build_session_show_value(
         value["session"]["git_observations"] = serde_json::to_value(observations)?;
     }
     value["related"] = serde_json::to_value(related)?;
+    if !related_graph.unresolved.is_empty() {
+        value["unresolved_related"] = serde_json::to_value(&related_graph.unresolved)?;
+    }
     if !revisions.is_empty() {
         value["revisions"] = serde_json::to_value(revisions)?;
     }
