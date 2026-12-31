@@ -116,8 +116,10 @@ def pages(repo, endpoint):
     return json.loads(response)
 
 
-def require_checks(repo, sha, checks):
+def require_checks(repo, sha, checks, suite=None):
     runs = [run for page in pages(repo, f"commits/{sha}/check-runs") for run in page["check_runs"]]
+    if suite is not None:
+        runs = [run for run in runs if run["check_suite"]["id"] == suite]
     suites = {}
     for name in sorted(checks):
         matching = [run for run in runs if run["name"] == name]
@@ -128,12 +130,26 @@ def require_checks(repo, sha, checks):
     return suites
 
 
+def ci_runs(repo, sha, event):
+    endpoint = f"actions/workflows/ci.yml/runs?event={event}&head_sha={sha}"
+    return [run for page in pages(repo, endpoint) for run in page["workflow_runs"]
+            if run["path"] == ".github/workflows/ci.yml" and run["event"] == event
+            and run["head_sha"] == sha]
+
+
+def require_main_ci(repo, sha):
+    pushes = [run for run in ci_runs(repo, sha, "push") if run["head_branch"] == "main"]
+    require(pushes, f"No main CI push run at {sha}.")
+    latest = max(pushes, key=lambda run: run["id"])
+    require(latest["status"] == "completed" and latest["conclusion"] == "success" and latest["check_suite_id"],
+            f"Main CI did not pass at {sha}.")
+    require_checks(repo, sha, CHECKS, suite=latest["check_suite_id"])
+
+
 def require_rehearsal(repo, head):
     suites = require_checks(repo, head, {"merge-gate", "pull-request", "rehearsal / verify"})
-    endpoint = f"actions/workflows/ci.yml/runs?event=pull_request&head_sha={head}"
-    ci = {run["check_suite_id"] for page in pages(repo, endpoint) for run in page["workflow_runs"]
-          if run["path"] == ".github/workflows/ci.yml" and run["event"] == "pull_request"
-          and run["head_sha"] == head and run["conclusion"] == "success"}
+    ci = {run["check_suite_id"] for run in ci_runs(repo, head, "pull_request")
+          if run["conclusion"] == "success"}
     require(ci & suites["merge-gate"] & suites["rehearsal / verify"],
             f"No successful PR CI run includes both the rehearsal and merge gate at {head}.")
 
@@ -145,7 +161,7 @@ def provenance(repo, sha, upstream):
            if pr["merged_at"] and pr["base"]["ref"] == "main" and pr["merge_commit_sha"] == sha
            and pr["base"]["repo"]["full_name"].lower() == repo.lower()]
     require(len(prs) == 1, f"Expected one merged PR on {repo} main for {sha}.")
-    require_checks(repo, sha, CHECKS)
+    require_main_ci(repo, sha)
     require_rehearsal(repo, prs[0]["head"]["sha"])
     return prs[0]["number"]
 
