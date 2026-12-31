@@ -76,6 +76,10 @@ impl SearchFilters {
     }
 
     pub(crate) fn has_advanced_filters(&self) -> bool {
+        self.per_session_limit.is_some() || self.has_advanced_filters_except_cap()
+    }
+
+    fn has_advanced_filters_except_cap(&self) -> bool {
         !self.time_bounds.is_empty()
             || self.role.is_some()
             || self.thread_role.is_some()
@@ -83,7 +87,6 @@ impl SearchFilters {
             || self.match_mode != MatchMode::Keywords
             || self.session_ids.is_some()
             || !self.or_queries.is_empty()
-            || self.per_session_limit.is_some()
             || self.around > 0
     }
 }

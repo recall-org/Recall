@@ -1,3 +1,5 @@
+mod window;
+
 use super::*;
 
 type MessageRow = (i64, MessageHit);
@@ -134,12 +136,21 @@ impl SearchEngine<'_> {
         .into_iter()
         .filter(|(_, q)| !q.is_empty())
         .collect();
-        let global_keyword = (tokens.len() == 1 || (short.is_empty() && active_fts.len() == 1))
-            && session_id.is_none()
+        let global = session_id.is_none()
             && matches!(filters.scope, ProjectScope::Global)
             && filters.sources.is_none()
             && filters.time_range == TimeRange::All
-            && !filters.has_advanced_filters();
+            && !filters.has_advanced_filters_except_cap();
+        let global_keyword = global
+            && filters.per_session_limit.is_none()
+            && (tokens.len() == 1 || (short.is_empty() && active_fts.len() == 1));
+        if global
+            && window::eligible(filters, &tokens, limit)
+            && let [("messages_fts", query)] = active_fts.as_slice()
+            && let Some(hits) = self.ranked_message_window(query, limit)?
+        {
+            return Ok(hits);
+        }
         let no_extra = ExtraAllPredicates::default();
         let mut lists = Vec::new();
         for (table, fts_query) in active_fts {

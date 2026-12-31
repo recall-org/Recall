@@ -11,6 +11,8 @@ use super::query::{
 use super::*;
 use std::collections::HashSet;
 
+const RANK_WINDOW: usize = 128;
+
 impl SearchEngine<'_> {
     fn ensure_trigram_ready(&self, tokens: &[String]) -> anyhow::Result<()> {
         if tokens.iter().any(|token| token_uses_trigram(token)) {
@@ -245,7 +247,6 @@ impl SearchEngine<'_> {
         excluded: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Option<Vec<Hit>>> {
-        const WINDOW: usize = 128;
         let mut stmt = self.conn.prepare(
             "WITH candidates AS MATERIALIZED (
                 SELECT rowid AS id, rank AS score FROM messages_fts
@@ -263,7 +264,7 @@ impl SearchEngine<'_> {
              FROM boundary b LEFT JOIN winners w ON true
              ORDER BY w.best_rank, w.session_id",
         )?;
-        let mut rows = stmt.query(rusqlite::params![query, WINDOW, excluded, limit])?;
+        let mut rows = stmt.query(rusqlite::params![query, RANK_WINDOW, excluded, limit])?;
         let mut hits = Vec::with_capacity(limit);
         let mut complete = false;
         while let Some(row) = rows.next()? {
