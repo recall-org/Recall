@@ -239,6 +239,48 @@ impl SearchEngine<'_> {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    fn ranked_session_window(
+        &self,
+        query: &str,
+        excluded: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Option<Vec<Hit>>> {
+        const WINDOW: usize = 128;
+        let mut stmt = self.conn.prepare(
+            "WITH candidates AS MATERIALIZED (
+                SELECT rowid AS id, rank AS score FROM messages_fts
+                WHERE messages_fts MATCH ?1 ORDER BY rank, rowid LIMIT ?2
+             ), winners AS (
+                SELECT m.session_id, m.id, MIN(c.score) AS best_rank
+                FROM candidates c CROSS JOIN messages m ON m.id = c.id
+                JOIN sessions s ON s.id = m.session_id
+                WHERE ?3 IS NULL OR s.id != ?3
+                GROUP BY m.session_id ORDER BY best_rank, m.session_id LIMIT ?4
+             ), boundary AS (
+                SELECT CASE WHEN COUNT(*) = ?2 THEN MAX(score) END AS cutoff FROM candidates
+             )
+             SELECT w.session_id, w.id, w.best_rank, b.cutoff
+             FROM boundary b LEFT JOIN winners w ON true
+             ORDER BY w.best_rank, w.session_id",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![query, WINDOW, excluded, limit])?;
+        let mut hits = Vec::with_capacity(limit);
+        let mut complete = false;
+        while let Some(row) = rows.next()? {
+            let cutoff: Option<f64> = row.get(3)?;
+            complete = cutoff.is_none();
+            let Some(session_id) = row.get(0)? else {
+                break;
+            };
+            let score: f64 = row.get(2)?;
+            if cutoff.is_some_and(|bound| score >= bound) {
+                return Ok(None);
+            }
+            hits.push(Hit { session_id, message_id: row.get(1)? });
+        }
+        Ok((complete || hits.len() == limit).then_some(hits))
+    }
+
     pub(super) fn fts_table_search(
         &self,
         table: &'static str,
@@ -248,7 +290,7 @@ impl SearchEngine<'_> {
         extra: &ExtraAllPredicates<'_>,
     ) -> anyhow::Result<Vec<Hit>> {
         let metadata = message_metadata(filters);
-        let unfiltered = matches!(filters.scope, ProjectScope::Global)
+        let global = matches!(filters.scope, ProjectScope::Global)
             && filters.sources.is_none()
             && filters.time_range == TimeRange::All
             && filters.time_bounds.is_empty()
@@ -256,10 +298,24 @@ impl SearchEngine<'_> {
             && filters.role.is_none()
             && filters.exclude.is_empty()
             && filters.session_ids.is_none()
-            && filters.excluded_session_id.is_none()
             && extra.is_empty();
-        if unfiltered && table == "messages_fts" {
-            prefetch::dense_search(self.conn, &match_query)?;
+        let unfiltered = global && filters.excluded_session_id.is_none();
+        if global && table == "messages_fts" {
+            let size = prefetch::database_bytes(self.conn);
+            if size > prefetch::MAX_PREFETCH_BYTES
+                && !filters.has_advanced_filters()
+                && let Some(limit @ 1..=50) = limit
+                && let Some(hits) = self.ranked_session_window(
+                    &match_query,
+                    filters.excluded_session_id.as_deref(),
+                    limit,
+                )?
+            {
+                return Ok(hits);
+            }
+            if unfiltered {
+                prefetch::dense_search(self.conn, &match_query, size)?;
+            }
         }
         let mut sql = if unfiltered {
             format!(
