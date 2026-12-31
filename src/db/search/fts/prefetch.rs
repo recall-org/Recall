@@ -1,14 +1,15 @@
 use rusqlite::{Connection, OptionalExtension};
 
-pub(super) fn dense_search(conn: &Connection, query: &str) -> rusqlite::Result<()> {
-    const MAX_PREFETCH_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_PREFETCH_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(super) fn database_bytes(conn: &Connection) -> u64 {
+    conn.path().and_then(|path| std::fs::metadata(path).ok()).map_or(0, |m| m.len())
+}
+
+pub(super) fn dense_search(conn: &Connection, query: &str, size: u64) -> rusqlite::Result<()> {
     const MESSAGE_ID_GROUP: u64 = 32;
     const BYTES_PER_MATCHED_GROUP: u64 = 128 * 1024;
 
-    let Some(size) = conn.path().and_then(|path| std::fs::metadata(path).ok()).map(|m| m.len())
-    else {
-        return Ok(());
-    };
     if size == 0 || size > MAX_PREFETCH_BYTES {
         return Ok(());
     }
