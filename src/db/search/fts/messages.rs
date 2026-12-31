@@ -126,12 +126,6 @@ impl SearchEngine<'_> {
             return Ok(Vec::new());
         }
 
-        let global_keyword = tokens.len() == 1
-            && session_id.is_none()
-            && matches!(filters.scope, ProjectScope::Global)
-            && filters.sources.is_none()
-            && filters.time_range == TimeRange::All
-            && !filters.has_advanced_filters();
         let only_short = tokens.iter().all(|token| is_short_cjk_token(token));
         let active_fts: Vec<_> = [
             ("messages_fts", unicode61_fts5_query(&tokens, false)),
@@ -140,6 +134,12 @@ impl SearchEngine<'_> {
         .into_iter()
         .filter(|(_, q)| !q.is_empty())
         .collect();
+        let global_keyword = (tokens.len() == 1 || (short.is_empty() && active_fts.len() == 1))
+            && session_id.is_none()
+            && matches!(filters.scope, ProjectScope::Global)
+            && filters.sources.is_none()
+            && filters.time_range == TimeRange::All
+            && !filters.has_advanced_filters();
         let no_extra = ExtraAllPredicates::default();
         let mut lists = Vec::new();
         for (table, fts_query) in active_fts {
