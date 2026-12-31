@@ -1,6 +1,50 @@
 # Changelog
 
 
+## [1.3.1-rc.1](https://github.com/recall-org/Recall/compare/v1.3.0...v1.3.1-rc.1) (2026-12-31)
+
+
+### Features
+
+* **adapters:** recover Antigravity workspaces from last_conversations cache ([#682](https://github.com/recall-org/Recall/pull/682))
+* **adapters:** discover Cursor CLI chats from config overrides ([#684](https://github.com/recall-org/Recall/pull/684))
+* **mcp:** expand MCP host support and upgrade kitup to 0.2.0 ([#681](https://github.com/recall-org/Recall/pull/681))
+* **mcp:** add five agent hosts, desktop discovery, and confirmation ([#689](https://github.com/recall-org/Recall/pull/689))
+* **mcp:** detect unregistered local MCP hosts without subprocesses ([#690](https://github.com/recall-org/Recall/pull/690))
+* **cli:** prompt to install missing Skill and MCP on first launch ([#687](https://github.com/recall-org/Recall/pull/687))
+* **extension:** add manifest capability discovery for session trash ([#697](https://github.com/recall-org/Recall/pull/697))
+* **tui:** right-align session ages and show subagent count badge ([#696](https://github.com/recall-org/Recall/pull/696))
+* **tui:** integrate session_trash capability in forget popup ([#695](https://github.com/recall-org/Recall/pull/695))
+* **usage:** fix related graph recursion and add read-only session-set usage ([#700](https://github.com/recall-org/Recall/pull/700))
+
+
+### Fixes
+
+* **adapters:** guard Unix snapshot helpers on Windows ([#692](https://github.com/recall-org/Recall/pull/692))
+* **pi:** parse session_info name as custom title ([#694](https://github.com/recall-org/Recall/pull/694))
+* **tui:** clear straddling wide CJK cells around popup borders ([#693](https://github.com/recall-org/Recall/pull/693))
+* **export:** report all selectors absent from the local index ([#698](https://github.com/recall-org/Recall/pull/698))
+* **search:** use the error index for failed calls without time bounds ([#702](https://github.com/recall-org/Recall/pull/702))
+* **search:** reduce message reads for global keyword searches ([#703](https://github.com/recall-org/Recall/pull/703))
+
+
+### Performance
+
+* **search:** use the message index for global multi-keyword searches ([#704](https://github.com/recall-org/Recall/pull/704))
+* **search:** defer session lookups for ranked keyword searches ([#705](https://github.com/recall-org/Recall/pull/705))
+
+
+### Refactors
+
+* **adapters:** unify file scan specs and single-file parsers ([#679](https://github.com/recall-org/Recall/pull/679))
+* **adapters:** extract Cursor CLI store tests into submodule ([#683](https://github.com/recall-org/Recall/pull/683))
+
+
+### Documentation
+
+* **governance:** list module and extension maintainers ([#677](https://github.com/recall-org/Recall/pull/677))
+
+
 ## [1.3.0](https://github.com/recall-org/Recall/compare/v1.2.0...v1.3.0) (2026-12-24)
 
 
