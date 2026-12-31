@@ -8,7 +8,7 @@ use super::super::TimeRange;
 use super::super::filters::{MatchMode, contains_unicode_ci};
 use super::super::regex_match::budget::ScanTracker;
 use super::super::regex_match::compile_bounded_regex;
-use super::{NextSameTool, ToolCallSearchQuery, ToolCallStatusFilter};
+use super::{NextSameTool, ToolCallGroupBy, ToolCallSearchQuery, ToolCallStatusFilter};
 use crate::db::event_store::{EventReference, payload};
 
 type SqlParam = Box<dyn rusqlite::types::ToSql>;
@@ -62,12 +62,27 @@ pub(super) struct PairedCallMeta {
 }
 
 pub(super) fn build_tool_call_sql(query: &ToolCallSearchQuery) -> (String, Vec<SqlParam>) {
-    let mut sql = String::from(
+    let events = if query.status == ToolCallStatusFilter::Error
+        && query.time_range == TimeRange::All
+        && query.time_bounds.is_empty()
+        && query.sources.is_none()
+        && query.thread_role.is_none()
+        && query.session_ids.is_none()
+        && query.group_by == ToolCallGroupBy::Events
+        && query.tools.is_empty()
+        && query.kind.is_none()
+        && query.query.is_none()
+    {
+        "session_events e INDEXED BY idx_session_events_errors"
+    } else {
+        "session_events e"
+    };
+    let mut sql = format!(
         "SELECT e.id, e.session_id, s.source, s.directory,
                 COALESCE(NULLIF(TRIM(s.custom_title), ''), s.title),
                 e.event_seq, e.timestamp, e.kind, e.name, e.status, e.target,
                 e.message_seq, e.tool_call_id, e.summary, e.payload_state
-         FROM session_events e
+         FROM {events}
          JOIN sessions s ON s.id = e.session_id
          WHERE COALESCE(e.visibility, 'visible') = 'visible'",
     );
