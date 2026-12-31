@@ -100,7 +100,7 @@ impl SearchEngine<'_> {
                     session_id,
                     limit,
                     None,
-                    true,
+                    false,
                     &extra,
                 );
             }
@@ -113,19 +113,25 @@ impl SearchEngine<'_> {
                     session_id,
                     limit,
                     None,
-                    true,
+                    false,
                     &extra,
                 );
             }
             if !short.is_empty() {
                 let no_extra = ExtraAllPredicates::default();
                 return self.message_table_search(
-                    None, &short, filters, session_id, limit, None, true, &no_extra,
+                    None, &short, filters, session_id, limit, None, false, &no_extra,
                 );
             }
             return Ok(Vec::new());
         }
 
+        let global_keyword = tokens.len() == 1
+            && session_id.is_none()
+            && matches!(filters.scope, ProjectScope::Global)
+            && filters.sources.is_none()
+            && filters.time_range == TimeRange::All
+            && !filters.has_advanced_filters();
         let only_short = tokens.iter().all(|token| is_short_cjk_token(token));
         let active_fts: Vec<_> = [
             ("messages_fts", unicode61_fts5_query(&tokens, false)),
@@ -145,7 +151,7 @@ impl SearchEngine<'_> {
                     session_id,
                     limit,
                     None,
-                    false,
+                    global_keyword && table == "messages_fts",
                     &no_extra,
                 )?,
                 1.0,
@@ -167,7 +173,14 @@ impl SearchEngine<'_> {
                 .then_some(candidates.as_slice());
             lists.push((
                 self.message_table_search(
-                    None, &short, filters, session_id, limit, scope, false, &no_extra,
+                    None,
+                    &short,
+                    filters,
+                    session_id,
+                    limit,
+                    scope,
+                    global_keyword,
+                    &no_extra,
                 )?,
                 short_cjk_weight(&short, only_short),
             ));
@@ -208,7 +221,7 @@ impl SearchEngine<'_> {
         session_id: Option<&str>,
         limit: usize,
         candidates: Option<&[String]>,
-        require_all: bool,
+        global_keyword: bool,
         extra: &ExtraAllPredicates<'_>,
     ) -> anyhow::Result<Vec<MessageRow>> {
         if fts.is_none() && crate::db::short_index::ready(self.conn)? {
@@ -218,13 +231,15 @@ impl SearchEngine<'_> {
                 session_id,
                 limit,
                 candidates,
-                require_all,
+                global_keyword,
             );
         }
         let fts_table = fts.as_ref().map(|(table, _)| *table);
+        let messages =
+            if global_keyword { "messages m INDEXED BY idx_messages_search" } else { "messages m" };
         let (from, excerpt, predicate, rank_col, order_prefix) = match fts_table {
             Some(table) => (
-                format!("{table} JOIN messages m ON m.id={table}.rowid"),
+                format!("{table} JOIN {messages} ON m.id={table}.rowid"),
                 format!("snippet({table}, 0, char(1), char(2), '…', 48)"),
                 format!("{table} MATCH ?1"),
                 format!("{table}.rank AS sort_rank, "),
@@ -246,7 +261,13 @@ impl SearchEngine<'_> {
             "m.session_id",
         )?;
         if !short.is_empty() {
-            apply_short_cjk(&mut where_sql, &mut params, &mut param_idx, short, require_all);
+            apply_short_cjk(
+                &mut where_sql,
+                &mut params,
+                &mut param_idx,
+                short,
+                filters.match_mode == MatchMode::All,
+            );
         }
         apply_extra_all_predicates(self.conn, &mut where_sql, &mut params, &mut param_idx, extra)?;
         apply_filters(&mut where_sql, &mut params, &mut param_idx, filters);
@@ -313,14 +334,25 @@ impl SearchEngine<'_> {
         session_id: Option<&str>,
         limit: usize,
         candidates: Option<&[String]>,
-        require_all: bool,
+        global_keyword: bool,
     ) -> anyhow::Result<Vec<MessageRow>> {
-        let mut where_sql = String::from(
-            "WHERE EXISTS (SELECT 1 FROM messages_fts_short WHERE messages_fts_short MATCH ?1)
-               AND m.id IN (SELECT rowid FROM messages_fts_short WHERE messages_fts_short MATCH ?1)",
-        );
-        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> =
-            vec![Box::new(crate::db::short_index::query_mode(tokens, require_all))];
+        let (from, predicate) = if global_keyword {
+            (
+                "messages_fts_short CROSS JOIN messages m INDEXED BY idx_messages_search
+                 ON m.id=messages_fts_short.rowid",
+                "WHERE messages_fts_short MATCH ?1",
+            )
+        } else {
+            (
+                "messages m INDEXED BY idx_messages_session",
+                "WHERE EXISTS (SELECT 1 FROM messages_fts_short WHERE messages_fts_short MATCH ?1)
+                   AND m.id IN (SELECT rowid FROM messages_fts_short WHERE messages_fts_short MATCH ?1)",
+            )
+        };
+        let mut where_sql = String::from(predicate);
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(
+            crate::db::short_index::query_mode(tokens, filters.match_mode == MatchMode::All),
+        )];
         let mut param_idx = 2;
         apply_session_candidates(
             &mut where_sql,
@@ -341,7 +373,7 @@ impl SearchEngine<'_> {
                     SELECT m.id, m.session_id, m.seq,
                            COALESCE(m.timestamp, s.updated_at, s.started_at) AS sort_ts,
                            ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY COALESCE(m.timestamp, s.updated_at, s.started_at) DESC, m.session_id ASC, m.seq DESC, m.id DESC) AS session_rn
-                    FROM messages m INDEXED BY idx_messages_session JOIN sessions s ON s.id=m.session_id
+                    FROM {from} JOIN sessions s ON s.id=m.session_id
                     {where_sql}
                  ),
                  hits AS MATERIALIZED (
@@ -359,7 +391,7 @@ impl SearchEngine<'_> {
             format!(
                 "WITH hits AS MATERIALIZED (
                     SELECT m.id,m.session_id,m.seq,COALESCE(m.timestamp, s.updated_at, s.started_at) AS sort_ts
-                    FROM messages m INDEXED BY idx_messages_session JOIN sessions s ON s.id=m.session_id
+                    FROM {from} JOIN sessions s ON s.id=m.session_id
                     {where_sql}
                     ORDER BY sort_ts DESC,m.session_id ASC,m.seq DESC,m.id DESC LIMIT {limit}
                  ) SELECT m.id,m.session_id,s.source_id,s.source,s.title,m.seq,m.role,m.timestamp,m.content,s.directory
