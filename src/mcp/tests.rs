@@ -2,6 +2,7 @@ mod aggregate;
 mod discovery;
 mod evidence;
 mod file_history;
+mod file_outcome;
 mod filters;
 mod inline_budget;
 mod read_session;

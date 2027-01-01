@@ -56,9 +56,14 @@ pub(super) struct FileHistoryArgs {
         description = "Include command evidence matched by target identity or native absolute path. Inspect match_basis; commands do not prove a modification succeeded. Only valid with target_project."
     )]
     pub(super) include_command_candidates: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool")]
+    #[schemars(
+        description = "Use local events only. Show the tool's reported outcome (success, error or unknown) and the result event_ref when available. Requires target_project and event grouping. Success does not confirm file contents."
+    )]
+    pub(super) include_outcome: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_opaque_json")]
     #[schemars(
-        description = "Opaque next_cursor from structured file history. Repeat the same path, target_project, source, kind, since/until, and candidate selection; target-relevant index changes invalidate it. Only valid with target_project and event grouping."
+        description = "Opaque next_cursor from structured file history. Repeat the same path, target_project, source, kind, since/until, candidate selection and include_outcome; target-relevant index changes invalidate it. Only valid with target_project and event grouping."
     )]
     pub(super) cursor: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
@@ -153,6 +158,9 @@ pub(super) fn file_history_ready(
             return Err(format!("invalid group_by '{other}'; expected events or session"));
         }
     };
+    if args.include_outcome == Some(true) && (args.target_project.is_none() || group_by_session) {
+        return Err("include_outcome requires target_project and group_by=events".to_string());
+    }
     if group_by_session && args.cursor.is_some() {
         return Err("cursor cannot be combined with group_by=session".to_string());
     }
@@ -241,6 +249,7 @@ fn target_history(
         sources,
         kind: opt_trimmed(args.kind.as_deref()).map(str::to_string),
         include_command_candidates: args.include_command_candidates.unwrap_or(false),
+        include_outcome: args.include_outcome.unwrap_or(false),
         time_bounds,
         time_spec: crate::db::search::FileHistoryTimeSpec::from_raw(
             args.since.as_deref(),
@@ -248,7 +257,7 @@ fn target_history(
         ),
     };
     let limit = clamp_limit(args.limit, EVENT_LIMIT_DEFAULT, EVENT_LIMIT_MAX);
-    let local_only = !time_bounds.is_empty() || group_by_session;
+    let local_only = query.include_outcome || !time_bounds.is_empty() || group_by_session;
     let index_scope = local_only.then(|| "local_only".to_string());
     if group_by_session {
         let summary =

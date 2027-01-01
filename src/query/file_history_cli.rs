@@ -46,6 +46,7 @@ pub(super) fn run_file_history(args: &SearchArgs) -> Result<()> {
             sources,
             kind: args.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string),
             include_command_candidates: args.include_command_candidates,
+            include_outcome: args.include_outcome,
             time_bounds,
             time_spec: crate::db::search::FileHistoryTimeSpec::from_raw(
                 args.since.as_deref().or(args.time.as_deref()),
@@ -180,6 +181,12 @@ fn emit_target_events_output(
                     row.hit.session.title
                 );
                 println!("  event_ref: {}", row.evidence.event_ref);
+                if let Some(outcome) = &row.evidence.outcome {
+                    println!("  tool outcome: {}", outcome.status);
+                    if let Some(reference) = &outcome.event_ref {
+                        println!("  result event_ref: {reference}");
+                    }
+                }
             }
             if let Some(cursor) = &page.next_cursor {
                 eprintln!("Continue with --cursor '{}'.", cursor.replace('\'', "'\\''"));

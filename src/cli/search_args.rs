@@ -232,6 +232,12 @@ pub(crate) struct SearchArgs {
     #[arg(
         long,
         help_heading = "File History",
+        help = "Show tool outcomes for local file events (requires --file and --target-project)"
+    )]
+    pub(crate) include_outcome: bool,
+    #[arg(
+        long,
+        help_heading = "File History",
         help = "Opaque continuation cursor from previous --file --target-project output"
     )]
     pub(crate) cursor: Option<String>,

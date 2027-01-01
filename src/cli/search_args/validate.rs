@@ -31,6 +31,7 @@ impl SearchArgs {
             target_project,
             kind,
             include_command_candidates,
+            include_outcome,
             cursor,
             calls,
             status,
@@ -48,6 +49,10 @@ impl SearchArgs {
         }
 
         let file_mode = file.is_some();
+        reject_if(
+            *include_outcome && (!file_mode || target_project.is_none() || group_by.is_some()),
+            "--include-outcome requires --file and --target-project without --group-by",
+        )?;
         let calls_mode = *calls;
         let agg_requested = *count || (group_by.is_some() && !file_mode && !calls_mode);
 
