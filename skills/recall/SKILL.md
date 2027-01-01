@@ -44,6 +44,10 @@ Run install/uninstall only when explicitly requested; run `status` only when ask
 
 For specific historical evidence, call MCP `search_messages` with the current project. Each match includes `session_id`, `seq`, `role`, and an excerpt (plus optional inline `context_before`/`context_after` when `around` is `1` or `2`). Use `search_sessions` for broader discovery and `list_recent_sessions` when there is no query.
 
+For `search_messages` and `recall search --messages`, the local index uses `keywords` by default. Any term can match. The last term can match a prefix. For every term in one message without prefix matching, use `match: "all"` or `--match all`. For a substring such as `SessionIndex` in `getSessionIndex`, use `match: "literal"` or `--match literal`. Both alternatives search only the local index.
+
+If a search returns no messages, review the project, source, time range and session exclusions. Report that index freshness is unknown. If the user needs recent messages, suggest `recall sync` for the intended project and source. MCP never syncs. Run the CLI sync only with permission to update the index.
+
 When an excerpt needs deeper context, call `get_session` with `session_id` and `around_seq: <seq>` (or inclusive `from_seq`/`to_seq`). If preceding text fills the 8,800-byte budget before the anchor, pass `before: 0, after: 0`. Continue truncated pages with `session_id` + `next_cursor` alone. `first_message_byte_offset` locates a partial first message; reindexing invalidates cursors, and sequence numbers are index-local.
 
 `session_id` is Recall's index identity; `source_session_id` (from `get_session`) is the native tool's identity. `get_session` reports `first_message_seq` and `last_message_seq`. Set `include_events: true` only when bounded event summaries are needed; use `event_ref` reads for full preserved payloads.
@@ -66,7 +70,7 @@ recall session show --id <session-id> --messages --around-seq <seq> --before 3 -
 recall session show --id <session-id> --messages --cursor '<next_cursor>' --format json
 ```
 
-CLI around reads default to 6,000 chars (`--max-chars` 1–32,000). CLI `--session-id` does not infer a project from CWD. Add `--sync` only when fresh data matters and index mutation is permitted. Discover sources and capabilities with `recall info --format json` or `recall mcp capabilities --format json`. Queried keyword results are relevance-ranked and bounded (`--sort updated` does not override relevance); `literal` and `regex` matches return newest matches first.
+CLI around reads default to 6,000 chars (`--max-chars` 1–32,000). CLI `--session-id` does not infer a project from CWD. Use `recall session list --sync` only when fresh data matters and the user permits index updates. Discover sources and capabilities with `recall info --format json` or `recall mcp capabilities --format json`. Queried keyword results are relevance-ranked and bounded (`--sort updated` does not override relevance); `literal` and `regex` matches return newest matches first.
 
 ## Find Recent Work
 

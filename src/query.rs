@@ -187,6 +187,9 @@ fn run_message_search(args: &SearchArgs, query: &str) -> Result<()> {
             }))?
         ),
         SearchFormat::Text => {
+            if !team_only {
+                explain_message_search(query, &filters, local_only, matches.is_empty());
+            }
             for hit in &matches {
                 println!(
                     "{} #{} [{}] {}\n  {}",
@@ -215,6 +218,37 @@ fn run_message_search(args: &SearchArgs, query: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn explain_message_search(query: &str, filters: &SearchFilters, local_only: bool, empty: bool) {
+    let keywords = filters.match_mode == crate::db::search::MatchMode::Keywords;
+    let multiple_keywords = keywords && query.split_whitespace().nth(1).is_some();
+    if !empty && !multiple_keywords {
+        return;
+    }
+
+    let index = if local_only { "Local index only" } else { "Local index" };
+    let project = filters.scope.value().unwrap_or("all");
+    let sources = filters
+        .sources
+        .as_ref()
+        .map_or_else(|| "all sources".to_string(), |ids| format!("source={}", ids.join(",")));
+    eprintln!("{index} | project={project} | {sources} | match={}", filters.match_mode.as_str());
+
+    if multiple_keywords {
+        eprintln!("Local results can match any term. The last term can match a prefix.");
+    }
+    if empty {
+        eprintln!("Review your filters. Index freshness is unknown.");
+        if keywords && !multiple_keywords {
+            eprintln!("For a substring, try --match literal (local index only).");
+        }
+        eprintln!("For recent messages, use recall sync with the same project and source filters.");
+    } else {
+        eprintln!(
+            "Use --match all to require every term in one local message without prefix matching."
+        );
+    }
 }
 
 fn run_search(args: &SearchArgs, query: &str) -> Result<()> {
