@@ -55,6 +55,7 @@ impl SearchEngine<'_> {
              FROM json_each(?2) h CROSS JOIN messages m ON m.id=h.value
              JOIN sessions s ON s.id=m.session_id ORDER BY h.key",
             &[Box::new(query.to_owned()), Box::new(serde_json::to_string(&ids)?)],
+            ExcerptSource::Marked(&[]),
         )?;
         Ok(Some(hits))
     }
