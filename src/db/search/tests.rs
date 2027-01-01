@@ -292,6 +292,7 @@ fn file_history_pages_target_evidence_across_session_projects() {
         sources: None,
         kind: None,
         include_command_candidates: false,
+        include_outcome: false,
         time_bounds: super::TimeBounds::default(),
         time_spec: Default::default(),
     };

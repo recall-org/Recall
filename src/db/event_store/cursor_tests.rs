@@ -51,6 +51,7 @@ fn assert_replacement_invalidates_cursor(modified_seq: usize) {
         sources: None,
         kind: None,
         include_command_candidates: false,
+        include_outcome: false,
         time_bounds: crate::db::search::TimeBounds::default(),
         time_spec: Default::default(),
     };
@@ -111,6 +112,7 @@ fn file_history_relative_time_cursor_freezes_resolved_bounds_across_pages() {
         sources: None,
         kind: None,
         include_command_candidates: false,
+        include_outcome: false,
         time_bounds: crate::db::search::TimeBounds {
             since_ms: Some(1_700_000_000_000),
             until_ms: None,

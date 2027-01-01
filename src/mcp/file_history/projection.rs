@@ -47,6 +47,8 @@ pub(in crate::mcp) struct McpFileHistoryEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) outcome: Option<crate::db::search::FileOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) message_seq: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tool_call_id: Option<String>,
@@ -167,6 +169,7 @@ pub(in crate::mcp) fn project_evidence(
         event_ref: evidence.event_ref.clone(),
         actor: evidence.actor.clone(),
         status: evidence.status.clone(),
+        outcome: evidence.outcome.clone(),
         message_seq: evidence.message_seq,
         tool_call_id: evidence.tool_call_id.clone(),
         source_event_id: evidence.source_event_id.clone(),
@@ -201,6 +204,7 @@ mod tests {
             source_session_id: "src-1".into(),
             actor: "assistant".into(),
             status: None,
+            outcome: None,
             message_seq: None,
             tool_call_id: None,
             source_event_id: None,

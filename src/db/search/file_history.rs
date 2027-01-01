@@ -1,8 +1,10 @@
 use std::fmt::Write as _;
 mod coverage;
+mod outcome;
 mod rollup;
 mod target;
 
+pub(crate) use outcome::FileOutcome;
 pub(crate) use rollup::FileHistorySessionSummary;
 pub(crate) use target::FileHistoryTarget;
 
@@ -36,6 +38,8 @@ pub(crate) struct FileHistoryQuery {
     pub(crate) sources: Option<Vec<String>>,
     pub(crate) kind: Option<String>,
     pub(crate) include_command_candidates: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) include_outcome: bool,
     #[serde(skip)]
     pub(crate) time_bounds: TimeBounds,
     #[serde(default)]
@@ -48,6 +52,7 @@ impl FileHistoryQuery {
             && self.sources == cursor_query.sources
             && self.kind == cursor_query.kind
             && self.include_command_candidates == cursor_query.include_command_candidates
+            && self.include_outcome == cursor_query.include_outcome
             && self.time_spec == cursor_query.time_spec
             && (!self.time_spec.is_empty() || self.time_bounds == cursor_bounds)
     }
@@ -65,6 +70,8 @@ pub(crate) struct FileHistoryEvidence {
     pub(crate) source_session_id: String,
     pub(crate) actor: String,
     pub(crate) status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) outcome: Option<FileOutcome>,
     pub(crate) message_seq: Option<u32>,
     pub(crate) tool_call_id: Option<String>,
     pub(crate) source_event_id: Option<String>,
@@ -316,6 +323,7 @@ impl SearchEngine<'_> {
                             source_session_id: session.source_id.clone(),
                             actor: row.get(24)?,
                             status: row.get(25)?,
+                            outcome: None,
                             message_seq: row.get(26)?,
                             tool_call_id: row.get(27)?,
                             source_event_id: row.get(28)?,
@@ -433,6 +441,9 @@ impl SearchEngine<'_> {
             }
             hit.evidence.files_truncated =
                 hit.evidence.matching_file_associations > hit.evidence.files.len() as u64;
+            if query.include_outcome {
+                hit.evidence.outcome = outcome::lookup(&tx, hit)?;
+            }
         }
         let coverage = cursor
             .is_none()

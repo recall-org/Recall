@@ -13,7 +13,7 @@ pub(crate) use aggregate::{AggregateBucket, AggregateGroupBy};
 pub(crate) use file_history::FileHistoryMatch;
 pub(crate) use file_history::{
     FileHistoryCoverage, FileHistoryEvidence, FileHistoryPage, FileHistoryQuery,
-    FileHistorySessionSummary, FileHistoryTarget, FileHistoryTimeSpec,
+    FileHistorySessionSummary, FileHistoryTarget, FileHistoryTimeSpec, FileOutcome,
 };
 pub(crate) use filters::{
     MatchMode, MessageRoleFilter, TimeBounds, apply_session_time_bounds, parse_thread_role_str,
