@@ -222,6 +222,16 @@ impl<'a> SearchEngine<'a> {
         Self { conn }
     }
 
+    pub(crate) fn search_messages(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MessageHit>> {
+        Ok(self.search_messages_with_anchors(query, filters, session_id, limit)?.0)
+    }
+
     pub(crate) fn search(
         &self,
         query: &str,
@@ -381,11 +391,15 @@ impl<'a> SearchEngine<'a> {
     }
 }
 
-fn message_excerpt(marked: &str) -> String {
-    let hit = marked.find('\u{1}').map_or(0, |position| marked[..position].chars().count());
-    let start = hit.saturating_sub(160);
+fn message_excerpt(content: &str, offset: usize) -> String {
+    let start = content[..offset]
+        .char_indices()
+        .rev()
+        .filter(|(_, c)| !matches!(c, '\x01' | '\x02'))
+        .nth(159)
+        .map_or(0, |(i, _)| i);
     let mut excerpt: String =
-        marked.chars().filter(|c| !matches!(c, '\u{1}' | '\u{2}')).skip(start).take(400).collect();
+        content[start..].chars().filter(|c| !matches!(c, '\x01' | '\x02')).take(400).collect();
     if start > 0 {
         excerpt.insert(0, '…');
     }

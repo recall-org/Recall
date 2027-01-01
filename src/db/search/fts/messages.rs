@@ -1,17 +1,18 @@
+mod rows;
 mod window;
 
 use super::*;
 
-type MessageRow = (i64, MessageHit);
+use rows::{ExcerptSource, MessageRow, select_hits};
 
 impl SearchEngine<'_> {
-    pub(crate) fn search_messages(
+    pub(crate) fn search_messages_with_anchors(
         &self,
         query: &str,
         filters: &SearchFilters,
         session_id: Option<&str>,
         limit: usize,
-    ) -> anyhow::Result<Vec<MessageHit>> {
+    ) -> anyhow::Result<(Vec<MessageHit>, Vec<Option<String>>)> {
         let _snapshot =
             self.conn.is_autocommit().then(|| self.conn.unchecked_transaction()).transpose()?;
         anyhow::ensure!((1..=50).contains(&limit), "limit must be between 1 and 50");
@@ -32,7 +33,7 @@ impl SearchEngine<'_> {
             }
             let mut hits = self.regex_message_search(&queries, filters, session_id, limit)?;
             attach_neighbors(self.conn, &mut hits, filters.around)?;
-            return Ok(hits);
+            return Ok((hits, Vec::new()));
         }
         let fetch_limit =
             if extra.is_empty() { limit } else { limit.saturating_mul(2).clamp(20, 100) };
@@ -49,26 +50,9 @@ impl SearchEngine<'_> {
             }
             fuse_messages(lists)
         };
-        let mut final_hits: Vec<MessageHit> = if let Some(cap) = filters.per_session_limit {
-            let cap = usize::try_from(cap).unwrap_or(5);
-            let mut counts: HashMap<String, usize> = HashMap::new();
-            let mut kept = Vec::with_capacity(limit);
-            for (_, hit) in rows {
-                let seen = counts.entry(hit.session_id.clone()).or_insert(0);
-                if *seen < cap {
-                    *seen += 1;
-                    kept.push(hit);
-                    if kept.len() == limit {
-                        break;
-                    }
-                }
-            }
-            kept
-        } else {
-            rows.into_iter().take(limit).map(|(_, hit)| hit).collect()
-        };
+        let (mut final_hits, anchors) = select_hits(rows, filters.per_session_limit, limit);
         attach_neighbors(self.conn, &mut final_hits, filters.around)?;
-        Ok(final_hits)
+        Ok((final_hits, anchors))
     }
 
     fn single_message_search(
@@ -79,7 +63,8 @@ impl SearchEngine<'_> {
         limit: usize,
     ) -> anyhow::Result<Vec<MessageRow>> {
         if filters.match_mode == MatchMode::Literal {
-            return self.literal_message_search(query, filters, session_id, limit);
+            let rows = self.literal_message_search(query, filters, session_id, limit)?;
+            return Ok(rows.into_iter().map(|(id, hit)| (id, hit, None)).collect());
         }
         let tokens = tokenize_query(query);
         if tokens.is_empty() {
@@ -157,7 +142,7 @@ impl SearchEngine<'_> {
             lists.push((
                 self.message_table_search(
                     Some((table, fts_query)),
-                    &[],
+                    &short,
                     filters,
                     session_id,
                     limit,
@@ -171,12 +156,12 @@ impl SearchEngine<'_> {
         if !short.is_empty() {
             let primary_count = lists
                 .iter()
-                .flat_map(|(hits, _)| hits.iter().map(|(id, _)| *id))
+                .flat_map(|(hits, _)| hits.iter().map(|(id, _, _)| *id))
                 .collect::<HashSet<_>>()
                 .len();
             let candidates: Vec<_> = lists
                 .iter()
-                .flat_map(|(hits, _)| hits.iter().map(|(_, hit)| hit.session_id.clone()))
+                .flat_map(|(hits, _)| hits.iter().map(|(_, hit, _)| hit.session_id.clone()))
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
@@ -200,7 +185,7 @@ impl SearchEngine<'_> {
         if hits.len() < 5 {
             let fallback = cjk_trigram_fallback(&tokens);
             if !fallback.is_empty() {
-                let mut seen: HashSet<_> = hits.iter().map(|(id, _)| *id).collect();
+                let mut seen: HashSet<_> = hits.iter().map(|(id, _, _)| *id).collect();
                 for row in self.message_table_search(
                     Some(("messages_fts_trigram", fallback)),
                     &[],
@@ -271,7 +256,7 @@ impl SearchEngine<'_> {
             candidates,
             "m.session_id",
         )?;
-        if !short.is_empty() {
+        if fts_table.is_none() && !short.is_empty() {
             apply_short_cjk(
                 &mut where_sql,
                 &mut params,
@@ -335,7 +320,12 @@ impl SearchEngine<'_> {
                  ORDER BY {tail_order} LIMIT {limit}"
             )
         };
-        self.message_rows(&sql, &params)
+        let source = if fts_table.is_some() {
+            ExcerptSource::Marked(short)
+        } else {
+            ExcerptSource::Scanned(short)
+        };
+        self.message_rows(&sql, &params, source)
     }
 
     fn indexed_short_messages(
@@ -410,17 +400,19 @@ impl SearchEngine<'_> {
                    ORDER BY h.sort_ts DESC,h.session_id ASC,h.seq DESC,h.id DESC"
             )
         };
-        self.message_rows(&sql, &params)
+        self.message_rows(&sql, &params, ExcerptSource::Indexed(tokens))
     }
 
     fn message_rows(
         &self,
         sql: &str,
         params: &[Box<dyn rusqlite::types::ToSql>],
+        source: ExcerptSource<'_>,
     ) -> anyhow::Result<Vec<MessageRow>> {
         let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(AsRef::as_ref).collect();
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(refs.as_slice(), |row| {
+            let (excerpt, anchor) = source.excerpt(&row.get::<_, String>(8)?);
             Ok((
                 row.get(0)?,
                 MessageHit {
@@ -432,19 +424,20 @@ impl SearchEngine<'_> {
                     seq: row.get(5)?,
                     role: row.get(6)?,
                     timestamp: row.get(7)?,
-                    excerpt: message_excerpt(&row.get::<_, String>(8)?),
+                    excerpt,
                     locations: Vec::new(),
                     alternative_versions: 0,
                     context_before: Vec::new(),
                     context_after: Vec::new(),
                 },
+                anchor,
             ))
         })?;
         let mut hits = rows.collect::<Result<Vec<_>, _>>()?;
-        let ids: Vec<_> = hits.iter().map(|(_, hit)| hit.session_id.as_str()).collect();
+        let ids: Vec<_> = hits.iter().map(|(_, hit, _)| hit.session_id.as_str()).collect();
         let locations = crate::host::locations_batch(self.conn, &ids)?;
         let alternatives = crate::db::remote_store::alternative_versions_batch(self.conn, &ids)?;
-        for (_, hit) in &mut hits {
+        for (_, hit, _) in &mut hits {
             hit.locations = locations.get(&hit.session_id).cloned().unwrap_or_default();
             hit.alternative_versions = alternatives.get(&hit.session_id).copied().unwrap_or(0);
         }
@@ -453,10 +446,10 @@ impl SearchEngine<'_> {
 }
 
 fn fuse_messages(lists: Vec<(Vec<MessageRow>, f64)>) -> Vec<MessageRow> {
-    let mut hits: HashMap<i64, (MessageHit, f64)> = HashMap::new();
+    let mut hits: HashMap<i64, (MessageHit, f64, Option<String>)> = HashMap::new();
     for (list, weight) in lists {
-        for (rank, (id, hit)) in list.into_iter().enumerate() {
-            hits.entry(id).or_insert((hit, 0.0)).1 += weight / (60 + rank) as f64;
+        for (rank, (id, hit, anchor)) in list.into_iter().enumerate() {
+            hits.entry(id).or_insert((hit, 0.0, anchor)).1 += weight / (60 + rank) as f64;
         }
     }
     let mut hits: Vec<_> = hits.into_iter().collect();
@@ -468,5 +461,5 @@ fn fuse_messages(lists: Vec<(Vec<MessageRow>, f64)>) -> Vec<MessageRow> {
             .then_with(|| a.1.0.seq.cmp(&b.1.0.seq))
             .then_with(|| a.0.cmp(&b.0))
     });
-    hits.into_iter().map(|(id, (hit, _))| (id, hit)).collect()
+    hits.into_iter().map(|(id, (hit, _, anchor))| (id, hit, anchor)).collect()
 }

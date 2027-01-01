@@ -87,29 +87,30 @@ pub(super) fn search_message_matches(
 
     let limit = clamp_limit(args.limit, SEARCH_LIMIT_DEFAULT, SEARCH_LIMIT_MAX);
     let multi_host = index_has_multiple_hosts(store);
-    let matches: Vec<McpMessageMatch> = if team_only {
-        Vec::new()
+    let (hits, anchors) = if team_only {
+        (Vec::new(), Vec::new())
     } else {
         SearchEngine::new(&store.conn)
-            .search_messages(&args.query, &filters, args.session_id.as_deref(), limit)
+            .search_messages_with_anchors(&args.query, &filters, args.session_id.as_deref(), limit)
             .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|hit| McpMessageMatch {
-                session_id: hit.session_id,
-                source: hit.source,
-                project: hit.project,
-                title: hit.title,
-                seq: hit.seq,
-                role: hit.role,
-                timestamp: hit.timestamp,
-                excerpt: sanitize_lossy_text(&hit.excerpt),
-                context_before: sanitize_neighbors(hit.context_before),
-                context_after: sanitize_neighbors(hit.context_after),
-                host: mcp_host_label(multi_host, &hit.locations),
-                alternative_versions: hit.alternative_versions,
-            })
-            .collect()
     };
+    let matches: Vec<McpMessageMatch> = hits
+        .into_iter()
+        .map(|hit| McpMessageMatch {
+            session_id: hit.session_id,
+            source: hit.source,
+            project: hit.project,
+            title: hit.title,
+            seq: hit.seq,
+            role: hit.role,
+            timestamp: hit.timestamp,
+            excerpt: sanitize_lossy_text(&hit.excerpt),
+            context_before: sanitize_neighbors(hit.context_before),
+            context_after: sanitize_neighbors(hit.context_after),
+            host: mcp_host_label(multi_host, &hit.locations),
+            alternative_versions: hit.alternative_versions,
+        })
+        .collect();
 
     let team_matches = if local_only {
         Vec::new()
@@ -136,14 +137,17 @@ pub(super) fn search_message_matches(
     let (fitted, context_trimmed) = if reserved > 0 {
         fit_local_matches(
             matches.clone(),
+            &anchors,
             index_scope,
             &current,
             excluded,
             full_budget.saturating_sub(reserved),
         )
-        .or_else(|_| fit_local_matches(matches, index_scope, &current, excluded, full_budget))?
+        .or_else(|_| {
+            fit_local_matches(matches, &anchors, index_scope, &current, excluded, full_budget)
+        })?
     } else {
-        fit_local_matches(matches, index_scope, &current, excluded, full_budget)?
+        fit_local_matches(matches, &anchors, index_scope, &current, excluded, full_budget)?
     };
     let mut payload = MessageMatchList {
         matches: fitted,
@@ -176,6 +180,7 @@ fn sanitize_neighbors(items: Vec<NeighborExcerpt>) -> Vec<NeighborExcerpt> {
 
 fn fit_local_matches(
     local_matches: Vec<McpMessageMatch>,
+    anchors: &[Option<String>],
     index_scope: Option<&'static str>,
     current: &CurrentSession,
     excluded: bool,
@@ -233,7 +238,21 @@ fn fit_local_matches(
         }
         skeleton = serde_json::to_vec(&payload).map_or(target, |bytes| bytes.len());
     }
+    let originals: Vec<_> = anchors
+        .iter()
+        .zip(&excerpts)
+        .enumerate()
+        .filter_map(|(index, (anchor, text))| Some((index, anchor.as_deref()?, text.clone())))
+        .collect();
     water_fill_strings(&mut excerpts, target.saturating_sub(skeleton));
+    for (index, anchor, original) in originals {
+        let excerpt = &mut excerpts[index];
+        if !excerpt.contains(anchor)
+            && let Some(position) = original.find(anchor)
+        {
+            *excerpt = fit_short_match(&original, position, anchor, excerpt);
+        }
+    }
     for (hit, excerpt) in payload.matches.iter_mut().zip(excerpts) {
         hit.excerpt = excerpt;
     }
@@ -242,4 +261,27 @@ fn fit_local_matches(
     }
     enforce_inline_budget(&payload, target)?;
     Ok((payload.matches, payload.context_trimmed))
+}
+
+fn fit_short_match(text: &str, position: usize, anchor: &str, clipped: &str) -> String {
+    use crate::db::message_store::{json_escaped_char_bytes, json_escaped_str_bytes};
+
+    let budget = json_escaped_str_bytes(clipped);
+    if budget < anchor.len() {
+        return clipped.to_owned();
+    }
+    let mut remaining = (budget - anchor.len()).saturating_sub(6) / 2;
+    let mut start = position;
+    for (index, ch) in text[..position].char_indices().rev() {
+        let cost = json_escaped_char_bytes(ch);
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        start = index;
+    }
+    if budget < anchor.len() + 6 {
+        return anchor.to_owned();
+    }
+    format!("…{}", truncate_json_bytes(&text[start..], budget - 3))
 }
